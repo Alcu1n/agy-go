@@ -1,0 +1,631 @@
+import Foundation
+
+public enum TransportTrack: String, Codable, Sendable, CaseIterable {
+    case lanBonjour = "Wi-Fi"
+    case tailscaleEmbedded = "Tailscale 内置"
+    case tailscaleSystem = "Tailscale 官方"
+    case e2eeRelay = "Relay"
+    case offline = "未连接"
+
+    public var badgeTitle: String { rawValue }
+
+    public var shortBadge: String {
+        switch self {
+        case .lanBonjour: return "Wi-Fi"
+        case .tailscaleEmbedded: return "Tailscale"
+        case .tailscaleSystem: return "Tailscale"
+        case .e2eeRelay: return "Relay"
+        case .offline: return "离线"
+        }
+    }
+}
+
+public enum ConnectionModePreference: String, Codable, CaseIterable, Identifiable, Sendable {
+    case auto = "auto"
+    case wifiOnly = "wifi"
+    case tailscaleOnly = "tailscale"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .auto: return "自动"
+        case .wifiOnly: return "局域网 Wi-Fi"
+        case .tailscaleOnly: return "Tailscale"
+        }
+    }
+}
+
+public enum TailscaleEngineMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case embedded = "embedded"
+    case officialApp = "official"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .embedded: return "内置模式"
+        case .officialApp: return "官方 App 模式"
+        }
+    }
+}
+
+public struct HostProfile: Identifiable, Codable, Hashable, Sendable {
+    public var id: String { hostId }
+    public let hostId: String
+    public var hostName: String
+    public var lanHost: String
+    public var lanPort: Int
+    public var tlsEnabled: Bool
+    public var spkiSha256: String
+    public var authToken: String
+    public var hostX25519PubKey: String
+    public var tailscaleHostname: String?
+    public var relayUrl: String?
+    public var relayChannelId: String?
+    public var lastConnectedMs: Int64
+}
+
+public struct PairingQRPayload: Codable, Sendable {
+    public let v: Int
+    public let hostId: String
+    public let hostName: String
+    public let lanHost: String
+    public let lanPort: Int
+    public let tlsEnabled: Bool
+    public let spkiSha256: String
+    public let pairingSecret: String
+    public let tailscaleHostname: String?
+    public let relayUrl: String?
+    public let relayChannelId: String?
+    public let hostX25519PubKey: String
+}
+
+public enum RunState: String, Codable, Sendable {
+    case idle = "RUN_STATE_IDLE"
+    case running = "RUN_STATE_RUNNING"
+    case waitingApproval = "RUN_STATE_WAITING_APPROVAL"
+    case waitingAnswer = "RUN_STATE_WAITING_ANSWER"
+    case cancelling = "RUN_STATE_CANCELLING"
+    case error = "RUN_STATE_ERROR"
+
+    public var isActive: Bool {
+        self == .running || self == .waitingApproval || self == .waitingAnswer || self == .cancelling
+    }
+
+    public var displayText: String {
+        switch self {
+        case .idle: return "就绪"
+        case .running: return "执行中"
+        case .waitingApproval: return "待审批"
+        case .waitingAnswer: return "待回答"
+        case .cancelling: return "中止中"
+        case .error: return "异常"
+        }
+    }
+}
+
+public enum RiskLevel: String, Codable, Sendable {
+    case low = "RISK_LEVEL_LOW"
+    case medium = "RISK_LEVEL_MEDIUM"
+    case high = "RISK_LEVEL_HIGH"
+
+    public var label: String {
+        switch self {
+        case .low: return "低风险"
+        case .medium: return "中风险"
+        case .high: return "高危操作"
+        }
+    }
+}
+
+public enum ApprovalDecision: String, Codable, Sendable {
+    case approveOnce = "APPROVAL_DECISION_APPROVE_ONCE"
+    case approveAlways = "APPROVAL_DECISION_APPROVE_ALWAYS"
+    case deny = "APPROVAL_DECISION_DENY"
+}
+
+public struct ProjectItem: Identifiable, Codable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let rootPath: String
+    public let gitBranch: String
+    public let dirtyFileCount: Int
+    public let lastActiveMs: Int64
+}
+
+public struct ConversationItem: Identifiable, Codable, Hashable, Sendable {
+    public let id: String
+    public let projectId: String
+    public var title: String
+    public var summary: String
+    public var runState: RunState
+    public var model: String
+    public var effort: String
+    public var pinned: Bool
+    public var starred: Bool
+    public var archived: Bool
+    public var tags: [String]
+    public var groupId: String
+    public var latestSequence: UInt64
+    public var createdAtMs: Int64
+    public var updatedAtMs: Int64
+    public var source: String
+}
+
+public struct ContextReference: Identifiable, Codable, Hashable, Sendable {
+    public var id: String { "\(kind):\(value)" }
+    public let kind: String
+    public let value: String
+    public let displayLabel: String
+
+    public init(kind: String, value: String, displayLabel: String) {
+        self.kind = kind
+        self.value = value
+        self.displayLabel = displayLabel
+    }
+}
+
+public struct ContextSearchItem: Identifiable, Codable, Hashable, Sendable {
+    public var id: String { "\(kind):\(value)" }
+    public let kind: String
+    public let value: String
+    public let title: String
+    public let subtitle: String
+}
+
+public struct SlashCommandItem: Identifiable, Codable, Hashable, Sendable {
+    public var id: String { command }
+    public let command: String
+    public let title: String
+    public let description: String
+    public let category: String
+}
+
+public struct ToolCallRecord: Identifiable, Codable, Hashable, Sendable {
+    public var id: String { callId }
+    public let callId: String
+    public let toolName: String
+    public let category: String
+    public let summary: String
+    public let argumentsJson: String
+    public let outputPreview: String
+    public let status: String
+    public let durationMs: Int64
+}
+
+public struct ApprovalRequestItem: Identifiable, Codable, Hashable, Sendable {
+    public var id: String { approvalId }
+    public let approvalId: String
+    public let toolName: String
+    public let title: String
+    public let commandOrTarget: String
+    public let rationale: String
+    public let riskLevel: RiskLevel
+    public let requireBiometric: Bool
+}
+
+public struct QuestionOptionItem: Identifiable, Codable, Hashable, Sendable {
+    public let id: String
+    public let label: String
+    public let recommended: Bool
+}
+
+public struct QuestionPromptItem: Identifiable, Codable, Hashable, Sendable {
+    public var id: String { questionId }
+    public let questionId: String
+    public let prompt: String
+    public let multiSelect: Bool
+    public let options: [QuestionOptionItem]
+}
+
+public struct SubagentItem: Identifiable, Codable, Hashable, Sendable {
+    public var id: String { agentId }
+    public let agentId: String
+    public let parentAgentId: String
+    public let role: String
+    public let status: String
+    public let focus: String
+    public let updatedAtMs: Int64
+}
+
+public struct ArtifactItem: Identifiable, Codable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let path: String
+    public let kind: String
+    public let updatedAtMs: Int64
+    public let requestsFeedback: Bool
+}
+
+public struct DiffFileSummary: Identifiable, Codable, Hashable, Sendable {
+    public var id: String { path }
+    public let path: String
+    public let status: String
+    public let insertions: Int
+    public let deletions: Int
+}
+
+public struct WorkspaceDiffResponse: Codable, Sendable {
+    public let branch: String
+    public let files: [DiffFileSummary]
+    public let totalInsertions: Int
+    public let totalDeletions: Int
+}
+
+public struct FileDiffResponse: Codable, Sendable {
+    public let filePath: String
+    public let language: String
+    public let unifiedDiff: String
+}
+
+public struct TerminalSessionItem: Identifiable, Codable, Hashable, Sendable {
+    public let id: String
+    public let projectId: String
+    public let title: String
+    public let cwd: String
+    public let running: Bool
+    public let cols: Int
+    public let rows: Int
+}
+
+public struct TerminalChunkItem: Codable, Sendable {
+    public let terminalId: String
+    public let seq: UInt64
+    public let dataBase64: String
+    public let text: String
+    public let exited: Bool
+    public let exitCode: Int?
+}
+
+public struct HostSettingsModel: Codable, Equatable, Sendable {
+    public var toolExecutionPolicy: String
+    public var terminalSandboxEnabled: Bool
+    public var nonWorkspaceFileAccess: String
+    public var internetAccessPolicy: String
+    public var keepAwakeOnActiveRun: Bool
+    public var commandAllowlist: [String]
+    public var commandDenylist: [String]
+    public var defaultModel: String
+    public var defaultEffort: String
+
+    public static let `default` = HostSettingsModel(
+        toolExecutionPolicy: "request-review",
+        terminalSandboxEnabled: true,
+        nonWorkspaceFileAccess: "ask",
+        internetAccessPolicy: "ask",
+        keepAwakeOnActiveRun: true,
+        commandAllowlist: ["git status", "git diff", "swift test"],
+        commandDenylist: ["rm -rf /"],
+        defaultModel: "Gemini 4 Neon",
+        defaultEffort: "high"
+    )
+}
+
+public struct PairedDeviceSummary: Identifiable, Codable, Hashable, Sendable {
+    public var id: String { clientId }
+    public let clientId: String
+    public let clientName: String
+    public let pairedAtMs: Int64
+    public let lastSeenMs: Int64
+}
+
+public struct HandshakeResponseModel: Codable, Sendable {
+    public let hostId: String
+    public let hostName: String
+    public let protocolVersion: String
+    public let agyVersion: String
+    public let spkiSha256: String
+    public let keepAwakeEnabled: Bool
+    public let tailscaleHostname: String
+    public let relayChannelId: String
+    public let availableModels: [String]
+    public let capabilities: [String]
+    public let slashCommands: [SlashCommandItem]?
+    public let pairedDevices: [PairedDeviceSummary]?
+}
+
+public struct AgentEventEnvelope: Identifiable, Codable, Sendable {
+    public var id: UInt64 { sequence }
+    public let sequence: UInt64
+    public let timestampMs: Int64
+    public let conversationId: String
+    public let turnId: String
+    public let payload: AgentEventPayload
+}
+
+public enum AgentEventPayload: Codable, Sendable {
+    case userMessage(clientMsgId: String, text: String, references: [ContextReference])
+    case thinkingDelta(delta: String, completed: Bool)
+    case textDelta(delta: String, completed: Bool)
+    case toolCall(ToolCallRecord)
+    case approvalRequest(ApprovalRequestItem)
+    case approvalResolved(approvalId: String, decision: ApprovalDecision, reason: String)
+    case questionPrompt(QuestionPromptItem)
+    case questionAnswered(questionId: String, selectedOptionIds: [String], customText: String)
+    case subagentState(SubagentItem)
+    case artifactUpdated(ArtifactItem)
+    case diffSummary(projectId: String, filesChanged: Int, insertions: Int, deletions: Int)
+    case runStateChanged(state: RunState, focus: String, errorMessage: String?)
+    case unknown
+
+    private enum CodingKeys: String, CodingKey {
+        case type, clientMsgId, text, references, delta, completed, toolCall, approval
+        case approvalId, decision, reason, question, questionId, selectedOptionIds, customText
+        case subagent, artifact, projectId, filesChanged, insertions, deletions, state, focus, errorMessage
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let type = try c.decode(String.self, forKey: .type)
+        switch type {
+        case "userMessage":
+            self = .userMessage(
+                clientMsgId: try c.decodeIfPresent(String.self, forKey: .clientMsgId) ?? "",
+                text: try c.decodeIfPresent(String.self, forKey: .text) ?? "",
+                references: try c.decodeIfPresent([ContextReference].self, forKey: .references) ?? []
+            )
+        case "thinkingDelta":
+            self = .thinkingDelta(
+                delta: try c.decodeIfPresent(String.self, forKey: .delta) ?? "",
+                completed: try c.decodeIfPresent(Bool.self, forKey: .completed) ?? false
+            )
+        case "textDelta":
+            self = .textDelta(
+                delta: try c.decodeIfPresent(String.self, forKey: .delta) ?? "",
+                completed: try c.decodeIfPresent(Bool.self, forKey: .completed) ?? false
+            )
+        case "toolCall":
+            self = .toolCall(try c.decode(ToolCallRecord.self, forKey: .toolCall))
+        case "approvalRequest":
+            self = .approvalRequest(try c.decode(ApprovalRequestItem.self, forKey: .approval))
+        case "approvalResolved":
+            self = .approvalResolved(
+                approvalId: try c.decode(String.self, forKey: .approvalId),
+                decision: try c.decode(ApprovalDecision.self, forKey: .decision),
+                reason: try c.decodeIfPresent(String.self, forKey: .reason) ?? ""
+            )
+        case "questionPrompt":
+            self = .questionPrompt(try c.decode(QuestionPromptItem.self, forKey: .question))
+        case "questionAnswered":
+            self = .questionAnswered(
+                questionId: try c.decode(String.self, forKey: .questionId),
+                selectedOptionIds: try c.decodeIfPresent([String].self, forKey: .selectedOptionIds) ?? [],
+                customText: try c.decodeIfPresent(String.self, forKey: .customText) ?? ""
+            )
+        case "subagentState":
+            self = .subagentState(try c.decode(SubagentItem.self, forKey: .subagent))
+        case "artifactUpdated":
+            self = .artifactUpdated(try c.decode(ArtifactItem.self, forKey: .artifact))
+        case "diffSummary":
+            self = .diffSummary(
+                projectId: try c.decodeIfPresent(String.self, forKey: .projectId) ?? "",
+                filesChanged: try c.decodeIfPresent(Int.self, forKey: .filesChanged) ?? 0,
+                insertions: try c.decodeIfPresent(Int.self, forKey: .insertions) ?? 0,
+                deletions: try c.decodeIfPresent(Int.self, forKey: .deletions) ?? 0
+            )
+        case "runStateChanged":
+            self = .runStateChanged(
+                state: try c.decode(RunState.self, forKey: .state),
+                focus: try c.decodeIfPresent(String.self, forKey: .focus) ?? "",
+                errorMessage: try c.decodeIfPresent(String.self, forKey: .errorMessage)
+            )
+        default:
+            self = .unknown
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case let .userMessage(clientMsgId, text, references):
+            try c.encode("userMessage", forKey: .type)
+            try c.encode(clientMsgId, forKey: .clientMsgId)
+            try c.encode(text, forKey: .text)
+            try c.encode(references, forKey: .references)
+        case let .thinkingDelta(delta, completed):
+            try c.encode("thinkingDelta", forKey: .type)
+            try c.encode(delta, forKey: .delta)
+            try c.encode(completed, forKey: .completed)
+        case let .textDelta(delta, completed):
+            try c.encode("textDelta", forKey: .type)
+            try c.encode(delta, forKey: .delta)
+            try c.encode(completed, forKey: .completed)
+        case let .toolCall(record):
+            try c.encode("toolCall", forKey: .type)
+            try c.encode(record, forKey: .toolCall)
+        case let .approvalRequest(req):
+            try c.encode("approvalRequest", forKey: .type)
+            try c.encode(req, forKey: .approval)
+        case let .approvalResolved(approvalId, decision, reason):
+            try c.encode("approvalResolved", forKey: .type)
+            try c.encode(approvalId, forKey: .approvalId)
+            try c.encode(decision, forKey: .decision)
+            try c.encode(reason, forKey: .reason)
+        case let .questionPrompt(q):
+            try c.encode("questionPrompt", forKey: .type)
+            try c.encode(q, forKey: .question)
+        case let .questionAnswered(qId, ids, text):
+            try c.encode("questionAnswered", forKey: .type)
+            try c.encode(qId, forKey: .questionId)
+            try c.encode(ids, forKey: .selectedOptionIds)
+            try c.encode(text, forKey: .customText)
+        case let .subagentState(sub):
+            try c.encode("subagentState", forKey: .type)
+            try c.encode(sub, forKey: .subagent)
+        case let .artifactUpdated(art):
+            try c.encode("artifactUpdated", forKey: .type)
+            try c.encode(art, forKey: .artifact)
+        case let .diffSummary(projectId, filesChanged, insertions, deletions):
+            try c.encode("diffSummary", forKey: .type)
+            try c.encode(projectId, forKey: .projectId)
+            try c.encode(filesChanged, forKey: .filesChanged)
+            try c.encode(insertions, forKey: .insertions)
+            try c.encode(deletions, forKey: .deletions)
+        case let .runStateChanged(state, focus, err):
+            try c.encode("runStateChanged", forKey: .type)
+            try c.encode(state, forKey: .state)
+            try c.encode(focus, forKey: .focus)
+            try c.encodeIfPresent(err, forKey: .errorMessage)
+        case .unknown:
+            try c.encode("unknown", forKey: .type)
+        }
+    }
+}
+
+/// View-ready aggregated turn representation built incrementally from Append-only Event Logs.
+public struct ChatTurn: Identifiable, Sendable {
+    public let id: String
+    public var role: Role
+    public var userText: String = ""
+    public var references: [ContextReference] = []
+    public var thinkingText: String = ""
+    public var thinkingCompleted: Bool = false
+    public var toolCalls: [ToolCallRecord] = []
+    public var assistantMarkdown: String = ""
+    public var assistantCompleted: Bool = false
+    public var timestampMs: Int64
+    public var isPendingOutbox: Bool = false
+
+    public enum Role: String, Sendable {
+        case user
+        case assistant
+    }
+}
+
+public struct OutboxDraft: Identifiable, Codable, Sendable {
+    public var id: String { clientMsgId }
+    public let clientMsgId: String
+    public let conversationId: String
+    public let text: String
+    public let references: [ContextReference]
+    public let createdAtMs: Int64
+}
+
+// MARK: - Workspace File Browser & Universal Preview Models
+
+public enum FilePreviewCategory: String, Codable, Hashable, Sendable {
+    case code
+    case markdown
+    case image
+    case html
+    case svg
+    case pdf
+    case binary
+}
+
+public struct WorkspaceFileEntry: Identifiable, Codable, Hashable, Sendable {
+    public var id: String { relativePath }
+    public let name: String
+    public let relativePath: String
+    public let absolutePath: String
+    public let isDirectory: Bool
+    public let sizeBytes: Int64
+    public let modifiedAtMs: Int64
+    public let `extension`: String
+    public let language: String
+    public let category: FilePreviewCategory
+    public let gitStatus: String?
+
+    public var formattedSize: String {
+        if isDirectory { return "" }
+        if sizeBytes < 1024 { return "\(sizeBytes) B" }
+        let kb = Double(sizeBytes) / 1024.0
+        if kb < 1024 { return String(format: "%.1f KB", kb) }
+        return String(format: "%.1f MB", kb / 1024.0)
+    }
+}
+
+public struct FilePreviewPayload: Codable, Sendable {
+    public let fileName: String
+    public let relativePath: String
+    public let absolutePath: String
+    public let projectId: String
+    public let mimeType: String
+    public let language: String
+    public let category: FilePreviewCategory
+    public let sizeBytes: Int64
+    public let lineCount: Int
+    public let truncated: Bool
+    public let textContent: String?
+    public let base64Content: String?
+}
+
+public struct FilePreviewRequest: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let path: String
+    public let displayTitle: String?
+    public let highlightStartLine: Int?
+    public let highlightEndLine: Int?
+
+    public init(
+        id: UUID = UUID(),
+        path: String,
+        displayTitle: String? = nil,
+        highlightStartLine: Int? = nil,
+        highlightEndLine: Int? = nil
+    ) {
+        self.id = id
+        self.path = path
+        self.displayTitle = displayTitle
+        self.highlightStartLine = highlightStartLine
+        self.highlightEndLine = highlightEndLine
+    }
+
+    public static func from(url: URL) -> FilePreviewRequest? {
+        if url.scheme == "file" {
+            let path = url.path
+            guard !path.isEmpty else { return nil }
+            let (startLine, endLine) = parseLineFragment(url.fragment)
+            return FilePreviewRequest(
+                path: path,
+                displayTitle: URL(fileURLWithPath: path).lastPathComponent,
+                highlightStartLine: startLine,
+                highlightEndLine: endLine
+            )
+        }
+        if url.scheme == "agyfile" {
+            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            guard let rawPath = comps?.queryItems?.first(where: { $0.name == "path" })?.value,
+                  !rawPath.isEmpty else {
+                return nil
+            }
+            let (startLine, endLine) = parseLineFragment(comps?.queryItems?.first(where: { $0.name == "lines" })?.value ?? url.fragment)
+            let cleaned = stripLineAnchor(from: rawPath)
+            let (inlineStart, inlineEnd) = parseLineSuffix(from: rawPath)
+            return FilePreviewRequest(
+                path: cleaned,
+                displayTitle: URL(fileURLWithPath: cleaned).lastPathComponent,
+                highlightStartLine: startLine ?? inlineStart,
+                highlightEndLine: endLine ?? inlineEnd
+            )
+        }
+        return nil
+    }
+
+    private static func parseLineFragment(_ fragment: String?) -> (Int?, Int?) {
+        guard let fragment, !fragment.isEmpty else { return (nil, nil) }
+        let cleaned = fragment.uppercased().replacingOccurrences(of: "L", with: "")
+        let parts = cleaned.split(separator: "-")
+        if parts.count == 2, let s = Int(parts[0]), let e = Int(parts[1]) {
+            return (min(s, e), max(s, e))
+        }
+        if let s = Int(cleaned) {
+            return (s, s)
+        }
+        return (nil, nil)
+    }
+
+    private static func parseLineSuffix(from raw: String) -> (Int?, Int?) {
+        guard let hashIdx = raw.lastIndex(of: "#") else { return (nil, nil) }
+        let frag = String(raw[raw.index(after: hashIdx)...])
+        return parseLineFragment(frag)
+    }
+
+    private static func stripLineAnchor(from raw: String) -> String {
+        if let hashIdx = raw.lastIndex(of: "#") {
+            return String(raw[..<hashIdx])
+        }
+        return raw
+    }
+}

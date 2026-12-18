@@ -1,0 +1,102 @@
+syntax = "proto3";
+package agy.remote.v1;
+
+message DiffFileSummary {
+  string path = 1;
+  string status = 2; // "M" | "A" | "D" | "R" | "?"
+  int32 insertions = 3;
+  int32 deletions = 4;
+}
+
+message GetWorkspaceDiffRequest {
+  string project_id = 1;
+}
+
+message GetWorkspaceDiffResponse {
+  string branch = 1;
+  repeated DiffFileSummary files = 2;
+  int32 total_insertions = 3;
+  int32 total_deletions = 4;
+}
+
+message GetFileDiffRequest {
+  string project_id = 1;
+  string file_path = 2;
+}
+
+message GetFileDiffResponse {
+  string file_path = 1;
+  string language = 2;
+  string unified_diff = 3;
+}
+
+message SearchContextRequest {
+  string project_id = 1;
+  string query = 2;
+  string category = 3; // "all" | "file" | "conversation" | "terminal" | "rule" | "mcp"
+}
+
+message SearchContextItem {
+  string kind = 1;
+  string value = 2;
+  string title = 3;
+  string subtitle = 4;
+}
+
+message SearchContextResponse {
+  repeated SearchContextItem items = 1;
+}
+
+message ArtifactItem {
+  string id = 1;
+  string title = 2;
+  string path = 3;
+  string kind = 4;
+  int64 updated_at_ms = 5;
+  bool requests_feedback = 6;
+}
+
+message ListArtifactsRequest {
+  string conversation_id = 1;
+}
+
+message ListArtifactsResponse {
+  repeated ArtifactItem artifacts = 1;
+}
+
+message ReadArtifactRequest {
+  string conversation_id = 1;
+  string artifact_id = 2;
+}
+
+message ReadArtifactResponse {
+  ArtifactItem artifact = 1;
+  string content_utf8 = 2;
+  bytes raw_bytes = 3;
+}
+
+message GetHostSettingsRequest {}
+
+message HostSettings {
+  string tool_execution_policy = 1;
+  bool terminal_sandbox_enabled = 2;
+  string non_workspace_file_access = 3;
+  string internet_access_policy = 4;
+  bool keep_awake_on_active_run = 5;
+  repeated string command_allowlist = 6;
+  repeated string command_denylist = 7;
+  string default_model = 8;
+  string default_effort = 9;
+}
+
+message GetHostSettingsResponse {
+  HostSettings settings = 1;
+}
+
+message UpdateHostSettingsRequest {
+  HostSettings settings = 1;
+}
+
+message UpdateHostSettingsResponse {
+  HostSettings settings = 1;
+}

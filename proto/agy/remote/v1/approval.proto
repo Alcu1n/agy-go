@@ -1,0 +1,68 @@
+syntax = "proto3";
+package agy.remote.v1;
+
+enum RiskLevel {
+  RISK_LEVEL_UNSPECIFIED = 0;
+  RISK_LEVEL_LOW = 1;
+  RISK_LEVEL_MEDIUM = 2;
+  RISK_LEVEL_HIGH = 3;
+}
+
+enum ApprovalDecision {
+  APPROVAL_DECISION_UNSPECIFIED = 0;
+  APPROVAL_DECISION_APPROVE_ONCE = 1;
+  APPROVAL_DECISION_APPROVE_ALWAYS = 2;
+  APPROVAL_DECISION_DENY = 3;
+}
+
+message ApprovalRequestEvent {
+  string approval_id = 1;
+  string tool_name = 2;
+  string title = 3;
+  string command_or_target = 4;
+  string rationale = 5;
+  RiskLevel risk_level = 6;
+  bool require_biometric = 7;
+}
+
+message ApprovalResolvedEvent {
+  string approval_id = 1;
+  ApprovalDecision decision = 2;
+  string reason = 3;
+}
+
+message SubmitApprovalRequest {
+  string conversation_id = 1;
+  string approval_id = 2;
+  ApprovalDecision decision = 3;
+  string reason = 4;
+  bool biometric_verified = 5;
+}
+
+message SubmitApprovalResponse {
+  bool accepted = 1;
+}
+
+message QuestionOption {
+  string id = 1;
+  string label = 2;
+  bool recommended = 3;
+}
+
+message QuestionPromptEvent {
+  string question_id = 1;
+  string prompt = 2;
+  bool multi_select = 3;
+  repeated QuestionOption options = 4;
+}
+
+message AnswerQuestionRequest {
+  string conversation_id = 1;
+  string question_id = 2;
+  repeated string selected_option_ids = 3;
+  string custom_text = 4;
+}
+
+message AnswerQuestionResponse {
+  bool accepted = 1;
+}

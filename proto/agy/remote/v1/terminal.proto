@@ -1,0 +1,53 @@
+syntax = "proto3";
+package agy.remote.v1;
+
+message TerminalSession {
+  string id = 1;
+  string project_id = 2;
+  string title = 3;
+  string cwd = 4;
+  bool running = 5;
+  int32 cols = 6;
+  int32 rows = 7;
+}
+
+message ListTerminalsRequest {
+  string project_id = 1;
+}
+
+message ListTerminalsResponse {
+  repeated TerminalSession terminals = 1;
+}
+
+message CreateTerminalRequest {
+  string project_id = 1;
+  string title = 2;
+  int32 cols = 3;
+  int32 rows = 4;
+}
+
+message CreateTerminalResponse {
+  TerminalSession terminal = 1;
+}
+
+message TerminalInput {
+  string terminal_id = 1;
+  oneof action {
+    bytes data = 2;
+    TerminalResize resize = 3;
+    string signal = 4; // "SIGINT" | "SIGTERM"
+  }
+}
+
+message TerminalResize {
+  int32 cols = 1;
+  int32 rows = 2;
+}
+
+message TerminalOutput {
+  string terminal_id = 1;
+  uint64 seq = 2;
+  bytes data = 3;
+  bool exited = 4;
+  int32 exit_code = 5;
+}

@@ -1,0 +1,56 @@
+syntax = "proto3";
+package agy.remote.v1;
+
+import "agy/remote/v1/conversation.proto";
+import "agy/remote/v1/events.proto";
+import "agy/remote/v1/approval.proto";
+import "agy/remote/v1/workspace.proto";
+import "agy/remote/v1/terminal.proto";
+
+service RemoteControlService {
+  rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
+  rpc ListProjects(ListProjectsRequest) returns (ListProjectsResponse);
+  rpc ListConversations(ListConversationsRequest) returns (ListConversationsResponse);
+  rpc CreateConversation(CreateConversationRequest) returns (CreateConversationResponse);
+  rpc UpdateConversation(UpdateConversationRequest) returns (UpdateConversationResponse);
+  rpc DeleteConversation(DeleteConversationRequest) returns (DeleteConversationResponse);
+
+  rpc SubscribeEvents(SubscribeEventsRequest) returns (stream AgentEventEnvelope);
+  rpc SendPrompt(SendPromptRequest) returns (SendPromptResponse);
+  rpc CancelRun(CancelRunRequest) returns (CancelRunResponse);
+  rpc SubmitApproval(SubmitApprovalRequest) returns (SubmitApprovalResponse);
+  rpc AnswerQuestion(AnswerQuestionRequest) returns (AnswerQuestionResponse);
+
+  rpc GetWorkspaceDiff(GetWorkspaceDiffRequest) returns (GetWorkspaceDiffResponse);
+  rpc GetFileDiff(GetFileDiffRequest) returns (GetFileDiffResponse);
+  rpc SearchWorkspaceContext(SearchContextRequest) returns (SearchContextResponse);
+  rpc ListArtifacts(ListArtifactsRequest) returns (ListArtifactsResponse);
+  rpc ReadArtifact(ReadArtifactRequest) returns (ReadArtifactResponse);
+
+  rpc ListTerminals(ListTerminalsRequest) returns (ListTerminalsResponse);
+  rpc CreateTerminal(CreateTerminalRequest) returns (CreateTerminalResponse);
+  rpc AttachTerminal(stream TerminalInput) returns (stream TerminalOutput);
+
+  rpc GetHostSettings(GetHostSettingsRequest) returns (GetHostSettingsResponse);
+  rpc UpdateHostSettings(UpdateHostSettingsRequest) returns (UpdateHostSettingsResponse);
+}
+
+message HandshakeRequest {
+  string client_id = 1;
+  string client_name = 2;
+  string protocol_version = 3;
+  string client_public_key = 4;
+}
+
+message HandshakeResponse {
+  string host_id = 1;
+  string host_name = 2;
+  string protocol_version = 3;
+  string agy_version = 4;
+  string spki_sha256 = 5;
+  bool keep_awake_enabled = 6;
+  string tailscale_hostname = 7;
+  string relay_channel_id = 8;
+  repeated string available_models = 9;
+  repeated string capabilities = 10;
+}

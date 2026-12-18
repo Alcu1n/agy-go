@@ -1,0 +1,920 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		00284E1803603A74D7EB6CD0 /* AgyGoNotificationService.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 1A0814FC7D5032957CDE21E9 /* AgyGoNotificationService.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		0229BB43195CC8B8C4AC15D6 /* WorkspaceSidebarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 257DC188339C027574A368D5 /* WorkspaceSidebarView.swift */; };
+		0485D306704CC176B791C18E /* TailscaleKit.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3F078F3A5FC9CEF21E623F50 /* TailscaleKit.xcframework */; };
+		14B0EDC2CE8ED380B1974D5F /* DiffReviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B118BC00C6DDA0158953F594 /* DiffReviewView.swift */; };
+		1B520164A8D41D22497A3721 /* TailscaleKit.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 3F078F3A5FC9CEF21E623F50 /* TailscaleKit.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		24F48547B7770FB4111F5E6A /* AuxWorkbenchSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9DF26B567B20C9DD985EE9C9 /* AuxWorkbenchSheet.swift */; };
+		36D3B6FF05DAFB1D99278FAF /* ApprovalAndQuestionViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 87D5BFF0B6AD1BA52865CD1F /* ApprovalAndQuestionViews.swift */; };
+		422ECDA8DDDCB609E89F5DAC /* AgyTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3EFCCEE715E91662E760814B /* AgyTheme.swift */; };
+		4333B08B3818B14EA715769C /* HostSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04AAAA8D5F1FD9E04C4B43C6 /* HostSettingsView.swift */; };
+		4778A540B9B7FAB45EAAA3B6 /* AgyLiveActivityWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 31579EF210961E567577513F /* AgyLiveActivityWidget.swift */; };
+		4A3562735928ADA2F51B9DD7 /* ChatCanvasView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 268B961496077F993E7C1AEE /* ChatCanvasView.swift */; };
+		55D9C6B2BA901E16412FF03A /* FileBrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0D298907A61AA9CBF4C3356 /* FileBrowserView.swift */; };
+		63D98C67520032B3F26C660B /* FilePreviewSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 825E861EAA54E8C57E482CC2 /* FilePreviewSheet.swift */; };
+		6BA28D5E9DF00B99408BD94C /* InteractiveTerminalView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1DE0C8E84E26E0D75E840F4 /* InteractiveTerminalView.swift */; };
+		6F9B22E461F3F8764CFBB384 /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 105599412B65C092FB52F455 /* NotificationService.swift */; };
+		761BC0D4F634D3FD092DAFAA /* AgyAppStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C94AFF0FEFB365E1674E42E /* AgyAppStore.swift */; };
+		792D699ED93479EBB8EE56E9 /* AgyAppIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = B096BFB0DD6CADE6DE0DAF69 /* AgyAppIntents.swift */; };
+		7BA92F9CE984211C3FAB32A5 /* StreamingMarkdownView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64926CFD7301F4B9B7E3CCFE /* StreamingMarkdownView.swift */; };
+		8206A03C61F058431FEC00EF /* ContextPickerSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 09F6549FF5EF9AB6F588C226 /* ContextPickerSheets.swift */; };
+		896BEE3FE3F58CBAE8AADC4D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 052B0D314D2808E8F8972043 /* Assets.xcassets */; };
+		967EEF3984790E1583C9B8CF /* AgyLiveActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3D6C86D9BED081CF3C72DDAA /* AgyLiveActivityAttributes.swift */; };
+		9AB36778E945E37B7BA50DC8 /* MultipathTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 036921880CD7CA236EDECADF /* MultipathTransport.swift */; };
+		9EEE5320D0AEC5B148F0A170 /* AgyGoApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECAD89B665D260CA51903E01 /* AgyGoApp.swift */; };
+		AC9630825584CAE0C5B863F8 /* ArtifactsAndAgentsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1439D89CA527A180D99C5472 /* ArtifactsAndAgentsView.swift */; };
+		AD2D8A7BBFC10ADC7D3AC872 /* ToolAndThinkingViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B83C06F7A824A5367364096 /* ToolAndThinkingViews.swift */; };
+		B0836912B465A70C66AD98AE /* EmbeddedTailscaleManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F5059778D792B65D077B8D5 /* EmbeddedTailscaleManager.swift */; };
+		B58B4E933878D3F1A6E969EA /* AgyLiveActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3D6C86D9BED081CF3C72DDAA /* AgyLiveActivityAttributes.swift */; };
+		BE92E10E32DE15DFC2ABC40A /* LocalEventStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A417AC796D65EA4DAF348FAD /* LocalEventStore.swift */; };
+		CDA8149D6CE781C236C511F1 /* VariableBlurView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77F9D2FA56BE5F08407D1D2A /* VariableBlurView.swift */; };
+		D4C49E9B42A95D8E9A1CF594 /* AgyE2EECrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AD23A333CD6850F3102CD33 /* AgyE2EECrypto.swift */; };
+		D5476805BA4FC4FBFE88E06B /* AgyAPIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 980AC32BCDD61DB79087404F /* AgyAPIClient.swift */; };
+		D5BF9036ACE268140348200E /* AgyGoLiveActivityExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 43358B88E1152954BBC6908C /* AgyGoLiveActivityExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		D9333426A417A915C8995703 /* RootNavigationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7BB0D57A5CBDA9A5C4F3F19 /* RootNavigationView.swift */; };
+		E2F818331339F822009D8C5A /* AgyGoTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C413761197B963136C073EF4 /* AgyGoTests.swift */; };
+		E34DE2C1802254EA8478AAA4 /* AgyModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F62E9DB790B979C6F51746 /* AgyModels.swift */; };
+		F212F6F38F99A3BB0EF34705 /* AgyE2EECrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AD23A333CD6850F3102CD33 /* AgyE2EECrypto.swift */; };
+		FEA130C0007ADFA9C2BFA5E6 /* PairingSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD44238DE13029268A950B4D /* PairingSheetView.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		59FF88B5124F40093FED9041 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 658B97CD1A2588DE5B5B0E98 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = EA68C3DBE8263FFAEB5DC27F;
+			remoteInfo = AgyGoLiveActivityExtension;
+		};
+		7CFEE98D39383534FD57E31A /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 658B97CD1A2588DE5B5B0E98 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = B6695B149DC2EE3C37FFA5CA;
+			remoteInfo = AgyGo;
+		};
+		C981C177C75535697CDF20AE /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 658B97CD1A2588DE5B5B0E98 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 6DC9DFE1A72BCC1B45A2992A;
+			remoteInfo = AgyGoNotificationService;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		5F794863AF50676886AEC9A9 /* Embed Frameworks */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 10;
+			files = (
+				1B520164A8D41D22497A3721 /* TailscaleKit.xcframework in Embed Frameworks */,
+			);
+			name = "Embed Frameworks";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		82F256794D13B2695A8A891D /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				D5BF9036ACE268140348200E /* AgyGoLiveActivityExtension.appex in Embed Foundation Extensions */,
+				00284E1803603A74D7EB6CD0 /* AgyGoNotificationService.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		036921880CD7CA236EDECADF /* MultipathTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultipathTransport.swift; sourceTree = "<group>"; };
+		04AAAA8D5F1FD9E04C4B43C6 /* HostSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostSettingsView.swift; sourceTree = "<group>"; };
+		052B0D314D2808E8F8972043 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		09F6549FF5EF9AB6F588C226 /* ContextPickerSheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContextPickerSheets.swift; sourceTree = "<group>"; };
+		105599412B65C092FB52F455 /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
+		1439D89CA527A180D99C5472 /* ArtifactsAndAgentsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArtifactsAndAgentsView.swift; sourceTree = "<group>"; };
+		1A0814FC7D5032957CDE21E9 /* AgyGoNotificationService.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = AgyGoNotificationService.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		1C94AFF0FEFB365E1674E42E /* AgyAppStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgyAppStore.swift; sourceTree = "<group>"; };
+		257DC188339C027574A368D5 /* WorkspaceSidebarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceSidebarView.swift; sourceTree = "<group>"; };
+		268B961496077F993E7C1AEE /* ChatCanvasView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatCanvasView.swift; sourceTree = "<group>"; };
+		2B83C06F7A824A5367364096 /* ToolAndThinkingViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolAndThinkingViews.swift; sourceTree = "<group>"; };
+		2FEB6CF286F7F70C7A14FF66 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		31579EF210961E567577513F /* AgyLiveActivityWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgyLiveActivityWidget.swift; sourceTree = "<group>"; };
+		3D6C86D9BED081CF3C72DDAA /* AgyLiveActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgyLiveActivityAttributes.swift; sourceTree = "<group>"; };
+		3EFCCEE715E91662E760814B /* AgyTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgyTheme.swift; sourceTree = "<group>"; };
+		3F078F3A5FC9CEF21E623F50 /* TailscaleKit.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = TailscaleKit.xcframework; path = Frameworks/TailscaleKit.xcframework; sourceTree = "<group>"; };
+		43358B88E1152954BBC6908C /* AgyGoLiveActivityExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = AgyGoLiveActivityExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		63D051BA78730E4908BE027F /* AgyGoTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AgyGoTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		64926CFD7301F4B9B7E3CCFE /* StreamingMarkdownView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamingMarkdownView.swift; sourceTree = "<group>"; };
+		6AD23A333CD6850F3102CD33 /* AgyE2EECrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgyE2EECrypto.swift; sourceTree = "<group>"; };
+		77F9D2FA56BE5F08407D1D2A /* VariableBlurView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VariableBlurView.swift; sourceTree = "<group>"; };
+		7F5059778D792B65D077B8D5 /* EmbeddedTailscaleManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddedTailscaleManager.swift; sourceTree = "<group>"; };
+		825E861EAA54E8C57E482CC2 /* FilePreviewSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilePreviewSheet.swift; sourceTree = "<group>"; };
+		87D5BFF0B6AD1BA52865CD1F /* ApprovalAndQuestionViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalAndQuestionViews.swift; sourceTree = "<group>"; };
+		898FAB1D28C4CACDD0D6044E /* Agy Go.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Agy Go.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		980AC32BCDD61DB79087404F /* AgyAPIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgyAPIClient.swift; sourceTree = "<group>"; };
+		9DF26B567B20C9DD985EE9C9 /* AuxWorkbenchSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuxWorkbenchSheet.swift; sourceTree = "<group>"; };
+		A0D298907A61AA9CBF4C3356 /* FileBrowserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileBrowserView.swift; sourceTree = "<group>"; };
+		A417AC796D65EA4DAF348FAD /* LocalEventStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalEventStore.swift; sourceTree = "<group>"; };
+		B096BFB0DD6CADE6DE0DAF69 /* AgyAppIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgyAppIntents.swift; sourceTree = "<group>"; };
+		B118BC00C6DDA0158953F594 /* DiffReviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiffReviewView.swift; sourceTree = "<group>"; };
+		BA88CE7590FDA19231B43CBF /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		C413761197B963136C073EF4 /* AgyGoTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgyGoTests.swift; sourceTree = "<group>"; };
+		D1DE0C8E84E26E0D75E840F4 /* InteractiveTerminalView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InteractiveTerminalView.swift; sourceTree = "<group>"; };
+		D5F62E9DB790B979C6F51746 /* AgyModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgyModels.swift; sourceTree = "<group>"; };
+		D7BB0D57A5CBDA9A5C4F3F19 /* RootNavigationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootNavigationView.swift; sourceTree = "<group>"; };
+		DD44238DE13029268A950B4D /* PairingSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingSheetView.swift; sourceTree = "<group>"; };
+		E8D8A7F68589935D197B2313 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		ECAD89B665D260CA51903E01 /* AgyGoApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgyGoApp.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		51A54CB97B1607852CE4E5A9 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				0485D306704CC176B791C18E /* TailscaleKit.xcframework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		03B963D5EB8B60C41017936F /* NotificationService */ = {
+			isa = PBXGroup;
+			children = (
+				BA88CE7590FDA19231B43CBF /* Info.plist */,
+				105599412B65C092FB52F455 /* NotificationService.swift */,
+			);
+			path = NotificationService;
+			sourceTree = "<group>";
+		};
+		075EF9D617ED546A0D4070FE /* State */ = {
+			isa = PBXGroup;
+			children = (
+				1C94AFF0FEFB365E1674E42E /* AgyAppStore.swift */,
+			);
+			path = State;
+			sourceTree = "<group>";
+		};
+		0BF6B21E1B9B483D0A6767E8 /* ChatCanvas */ = {
+			isa = PBXGroup;
+			children = (
+				87D5BFF0B6AD1BA52865CD1F /* ApprovalAndQuestionViews.swift */,
+				268B961496077F993E7C1AEE /* ChatCanvasView.swift */,
+				09F6549FF5EF9AB6F588C226 /* ContextPickerSheets.swift */,
+				64926CFD7301F4B9B7E3CCFE /* StreamingMarkdownView.swift */,
+				2B83C06F7A824A5367364096 /* ToolAndThinkingViews.swift */,
+			);
+			path = ChatCanvas;
+			sourceTree = "<group>";
+		};
+		27B745CB006478A621061FF4 /* Extensions */ = {
+			isa = PBXGroup;
+			children = (
+				E5D4E471B7AB90305A63F14B /* LiveActivityWidget */,
+				03B963D5EB8B60C41017936F /* NotificationService */,
+			);
+			path = Extensions;
+			sourceTree = "<group>";
+		};
+		28CA788E54723C11681AB1BE /* Persistence */ = {
+			isa = PBXGroup;
+			children = (
+				A417AC796D65EA4DAF348FAD /* LocalEventStore.swift */,
+			);
+			path = Persistence;
+			sourceTree = "<group>";
+		};
+		28F92AF93A52A74CE8737379 /* Settings */ = {
+			isa = PBXGroup;
+			children = (
+				04AAAA8D5F1FD9E04C4B43C6 /* HostSettingsView.swift */,
+			);
+			path = Settings;
+			sourceTree = "<group>";
+		};
+		56C54EB12B6348BFFC432C76 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				898FAB1D28C4CACDD0D6044E /* Agy Go.app */,
+				43358B88E1152954BBC6908C /* AgyGoLiveActivityExtension.appex */,
+				1A0814FC7D5032957CDE21E9 /* AgyGoNotificationService.appex */,
+				63D051BA78730E4908BE027F /* AgyGoTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		5A4B03CDAF39C62C667B97B1 /* Tests */ = {
+			isa = PBXGroup;
+			children = (
+				C413761197B963136C073EF4 /* AgyGoTests.swift */,
+			);
+			path = Tests;
+			sourceTree = "<group>";
+		};
+		669D67BBF98E67257C064BA1 /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				6AD23A333CD6850F3102CD33 /* AgyE2EECrypto.swift */,
+				3D6C86D9BED081CF3C72DDAA /* AgyLiveActivityAttributes.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		6CA96F0A4785F947CBFB5634 /* Pairing */ = {
+			isa = PBXGroup;
+			children = (
+				DD44238DE13029268A950B4D /* PairingSheetView.swift */,
+			);
+			path = Pairing;
+			sourceTree = "<group>";
+		};
+		6EDF4FE9D33BE7B941D36044 /* Models */ = {
+			isa = PBXGroup;
+			children = (
+				D5F62E9DB790B979C6F51746 /* AgyModels.swift */,
+			);
+			path = Models;
+			sourceTree = "<group>";
+		};
+		7DB97C9ECAC8580669447AE2 /* Network */ = {
+			isa = PBXGroup;
+			children = (
+				980AC32BCDD61DB79087404F /* AgyAPIClient.swift */,
+				7F5059778D792B65D077B8D5 /* EmbeddedTailscaleManager.swift */,
+				036921880CD7CA236EDECADF /* MultipathTransport.swift */,
+			);
+			path = Network;
+			sourceTree = "<group>";
+		};
+		9A43EB18E1840C8FC4420EB5 = {
+			isa = PBXGroup;
+			children = (
+				FA5D7E4C791FCFF3CFE7FF3B /* AgyGo */,
+				27B745CB006478A621061FF4 /* Extensions */,
+				669D67BBF98E67257C064BA1 /* Shared */,
+				5A4B03CDAF39C62C667B97B1 /* Tests */,
+				C6B0D6CBEB30746C7A41A329 /* Frameworks */,
+				56C54EB12B6348BFFC432C76 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		9AC1D0A6124AEA7B469DC1F2 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				B096BFB0DD6CADE6DE0DAF69 /* AgyAppIntents.swift */,
+				ECAD89B665D260CA51903E01 /* AgyGoApp.swift */,
+				D7BB0D57A5CBDA9A5C4F3F19 /* RootNavigationView.swift */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		A891CCC3DA8FE418B7D960A7 /* DesignSystem */ = {
+			isa = PBXGroup;
+			children = (
+				3EFCCEE715E91662E760814B /* AgyTheme.swift */,
+				77F9D2FA56BE5F08407D1D2A /* VariableBlurView.swift */,
+			);
+			path = DesignSystem;
+			sourceTree = "<group>";
+		};
+		B0731BCEF9A84217A035314F /* HostWorkspace */ = {
+			isa = PBXGroup;
+			children = (
+				257DC188339C027574A368D5 /* WorkspaceSidebarView.swift */,
+			);
+			path = HostWorkspace;
+			sourceTree = "<group>";
+		};
+		B561FE2FAE064A99DD28E50B /* Features */ = {
+			isa = PBXGroup;
+			children = (
+				B7DB0ABBF3F0B154C36C0092 /* AuxWorkbench */,
+				0BF6B21E1B9B483D0A6767E8 /* ChatCanvas */,
+				B0731BCEF9A84217A035314F /* HostWorkspace */,
+				6CA96F0A4785F947CBFB5634 /* Pairing */,
+				28F92AF93A52A74CE8737379 /* Settings */,
+			);
+			path = Features;
+			sourceTree = "<group>";
+		};
+		B7DB0ABBF3F0B154C36C0092 /* AuxWorkbench */ = {
+			isa = PBXGroup;
+			children = (
+				1439D89CA527A180D99C5472 /* ArtifactsAndAgentsView.swift */,
+				9DF26B567B20C9DD985EE9C9 /* AuxWorkbenchSheet.swift */,
+				B118BC00C6DDA0158953F594 /* DiffReviewView.swift */,
+				A0D298907A61AA9CBF4C3356 /* FileBrowserView.swift */,
+				825E861EAA54E8C57E482CC2 /* FilePreviewSheet.swift */,
+				D1DE0C8E84E26E0D75E840F4 /* InteractiveTerminalView.swift */,
+			);
+			path = AuxWorkbench;
+			sourceTree = "<group>";
+		};
+		B99D766C58E806B6A90B8509 /* Core */ = {
+			isa = PBXGroup;
+			children = (
+				6EDF4FE9D33BE7B941D36044 /* Models */,
+				7DB97C9ECAC8580669447AE2 /* Network */,
+				28CA788E54723C11681AB1BE /* Persistence */,
+				075EF9D617ED546A0D4070FE /* State */,
+			);
+			path = Core;
+			sourceTree = "<group>";
+		};
+		C6B0D6CBEB30746C7A41A329 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				3F078F3A5FC9CEF21E623F50 /* TailscaleKit.xcframework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		E5D4E471B7AB90305A63F14B /* LiveActivityWidget */ = {
+			isa = PBXGroup;
+			children = (
+				31579EF210961E567577513F /* AgyLiveActivityWidget.swift */,
+				2FEB6CF286F7F70C7A14FF66 /* Info.plist */,
+			);
+			path = LiveActivityWidget;
+			sourceTree = "<group>";
+		};
+		FA5D7E4C791FCFF3CFE7FF3B /* AgyGo */ = {
+			isa = PBXGroup;
+			children = (
+				052B0D314D2808E8F8972043 /* Assets.xcassets */,
+				E8D8A7F68589935D197B2313 /* Info.plist */,
+				9AC1D0A6124AEA7B469DC1F2 /* App */,
+				B99D766C58E806B6A90B8509 /* Core */,
+				A891CCC3DA8FE418B7D960A7 /* DesignSystem */,
+				B561FE2FAE064A99DD28E50B /* Features */,
+			);
+			path = AgyGo;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		6652F3CCC2CFDE0021F72356 /* AgyGoTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 7868763E963C785A6AB3B3FE /* Build configuration list for PBXNativeTarget "AgyGoTests" */;
+			buildPhases = (
+				BD468297A6254BCB961FA817 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				0018E9B048BAF2C280B7C3BB /* PBXTargetDependency */,
+			);
+			name = AgyGoTests;
+			packageProductDependencies = (
+			);
+			productName = AgyGoTests;
+			productReference = 63D051BA78730E4908BE027F /* AgyGoTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		6DC9DFE1A72BCC1B45A2992A /* AgyGoNotificationService */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = EADC96AACCBA109B4EAE2FFC /* Build configuration list for PBXNativeTarget "AgyGoNotificationService" */;
+			buildPhases = (
+				09EC212A4561F7601D044F1D /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = AgyGoNotificationService;
+			packageProductDependencies = (
+			);
+			productName = AgyGoNotificationService;
+			productReference = 1A0814FC7D5032957CDE21E9 /* AgyGoNotificationService.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		B6695B149DC2EE3C37FFA5CA /* AgyGo */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 891217DB454813228241C3EB /* Build configuration list for PBXNativeTarget "AgyGo" */;
+			buildPhases = (
+				07C661E177D622CCDC518B87 /* Sources */,
+				E2A6406A8A156779E6E304F1 /* Resources */,
+				51A54CB97B1607852CE4E5A9 /* Frameworks */,
+				82F256794D13B2695A8A891D /* Embed Foundation Extensions */,
+				5F794863AF50676886AEC9A9 /* Embed Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				1BC3C8C153D3B2F2E0EC4BBF /* PBXTargetDependency */,
+				6C366CD4A6D9ADB12CF2FACF /* PBXTargetDependency */,
+			);
+			name = AgyGo;
+			packageProductDependencies = (
+			);
+			productName = AgyGo;
+			productReference = 898FAB1D28C4CACDD0D6044E /* Agy Go.app */;
+			productType = "com.apple.product-type.application";
+		};
+		EA68C3DBE8263FFAEB5DC27F /* AgyGoLiveActivityExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 48471F09A974E57DF3030C96 /* Build configuration list for PBXNativeTarget "AgyGoLiveActivityExtension" */;
+			buildPhases = (
+				83BD00958628942764FEC04D /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = AgyGoLiveActivityExtension;
+			packageProductDependencies = (
+			);
+			productName = AgyGoLiveActivityExtension;
+			productReference = 43358B88E1152954BBC6908C /* AgyGoLiveActivityExtension.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		658B97CD1A2588DE5B5B0E98 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					6652F3CCC2CFDE0021F72356 = {
+						ProvisioningStyle = Automatic;
+					};
+					6DC9DFE1A72BCC1B45A2992A = {
+						ProvisioningStyle = Automatic;
+					};
+					B6695B149DC2EE3C37FFA5CA = {
+						ProvisioningStyle = Automatic;
+					};
+					EA68C3DBE8263FFAEB5DC27F = {
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = D0E4E95700CCA7DD07BB5054 /* Build configuration list for PBXProject "AgyGo" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 9A43EB18E1840C8FC4420EB5;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 56C54EB12B6348BFFC432C76 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				B6695B149DC2EE3C37FFA5CA /* AgyGo */,
+				EA68C3DBE8263FFAEB5DC27F /* AgyGoLiveActivityExtension */,
+				6DC9DFE1A72BCC1B45A2992A /* AgyGoNotificationService */,
+				6652F3CCC2CFDE0021F72356 /* AgyGoTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		E2A6406A8A156779E6E304F1 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				896BEE3FE3F58CBAE8AADC4D /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		07C661E177D622CCDC518B87 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D5476805BA4FC4FBFE88E06B /* AgyAPIClient.swift in Sources */,
+				792D699ED93479EBB8EE56E9 /* AgyAppIntents.swift in Sources */,
+				761BC0D4F634D3FD092DAFAA /* AgyAppStore.swift in Sources */,
+				D4C49E9B42A95D8E9A1CF594 /* AgyE2EECrypto.swift in Sources */,
+				9EEE5320D0AEC5B148F0A170 /* AgyGoApp.swift in Sources */,
+				B58B4E933878D3F1A6E969EA /* AgyLiveActivityAttributes.swift in Sources */,
+				E34DE2C1802254EA8478AAA4 /* AgyModels.swift in Sources */,
+				422ECDA8DDDCB609E89F5DAC /* AgyTheme.swift in Sources */,
+				36D3B6FF05DAFB1D99278FAF /* ApprovalAndQuestionViews.swift in Sources */,
+				AC9630825584CAE0C5B863F8 /* ArtifactsAndAgentsView.swift in Sources */,
+				24F48547B7770FB4111F5E6A /* AuxWorkbenchSheet.swift in Sources */,
+				4A3562735928ADA2F51B9DD7 /* ChatCanvasView.swift in Sources */,
+				8206A03C61F058431FEC00EF /* ContextPickerSheets.swift in Sources */,
+				14B0EDC2CE8ED380B1974D5F /* DiffReviewView.swift in Sources */,
+				B0836912B465A70C66AD98AE /* EmbeddedTailscaleManager.swift in Sources */,
+				55D9C6B2BA901E16412FF03A /* FileBrowserView.swift in Sources */,
+				63D98C67520032B3F26C660B /* FilePreviewSheet.swift in Sources */,
+				4333B08B3818B14EA715769C /* HostSettingsView.swift in Sources */,
+				6BA28D5E9DF00B99408BD94C /* InteractiveTerminalView.swift in Sources */,
+				BE92E10E32DE15DFC2ABC40A /* LocalEventStore.swift in Sources */,
+				9AB36778E945E37B7BA50DC8 /* MultipathTransport.swift in Sources */,
+				FEA130C0007ADFA9C2BFA5E6 /* PairingSheetView.swift in Sources */,
+				D9333426A417A915C8995703 /* RootNavigationView.swift in Sources */,
+				7BA92F9CE984211C3FAB32A5 /* StreamingMarkdownView.swift in Sources */,
+				AD2D8A7BBFC10ADC7D3AC872 /* ToolAndThinkingViews.swift in Sources */,
+				CDA8149D6CE781C236C511F1 /* VariableBlurView.swift in Sources */,
+				0229BB43195CC8B8C4AC15D6 /* WorkspaceSidebarView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		09EC212A4561F7601D044F1D /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F212F6F38F99A3BB0EF34705 /* AgyE2EECrypto.swift in Sources */,
+				6F9B22E461F3F8764CFBB384 /* NotificationService.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		83BD00958628942764FEC04D /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				967EEF3984790E1583C9B8CF /* AgyLiveActivityAttributes.swift in Sources */,
+				4778A540B9B7FAB45EAAA3B6 /* AgyLiveActivityWidget.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		BD468297A6254BCB961FA817 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				E2F818331339F822009D8C5A /* AgyGoTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		0018E9B048BAF2C280B7C3BB /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = B6695B149DC2EE3C37FFA5CA /* AgyGo */;
+			targetProxy = 7CFEE98D39383534FD57E31A /* PBXContainerItemProxy */;
+		};
+		1BC3C8C153D3B2F2E0EC4BBF /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = EA68C3DBE8263FFAEB5DC27F /* AgyGoLiveActivityExtension */;
+			targetProxy = 59FF88B5124F40093FED9041 /* PBXContainerItemProxy */;
+		};
+		6C366CD4A6D9ADB12CF2FACF /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 6DC9DFE1A72BCC1B45A2992A /* AgyGoNotificationService */;
+			targetProxy = C981C177C75535697CDF20AE /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		01DC8838C34462E73C0C46AF /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = "";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		208C7334BAFC8687DAD57CF8 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				DEVELOPMENT_TEAM = RZD9M68FZ9;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Extensions/LiveActivityWidget/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.agygo.remote.liveactivity;
+				PRODUCT_NAME = AgyGoLiveActivityExtension;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		2E136417FBA970E6501CB72D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				DEVELOPMENT_TEAM = RZD9M68FZ9;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Frameworks\"",
+				);
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = AgyGo/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.agygo.remote;
+				PRODUCT_NAME = "Agy Go";
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		44BFDC14617D08C1E0CF7C53 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				DEVELOPMENT_TEAM = RZD9M68FZ9;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Extensions/NotificationService/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.agygo.remote.notificationservice;
+				PRODUCT_NAME = AgyGoNotificationService;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		676EC7B407058FD096DA6BF2 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				DEVELOPMENT_TEAM = RZD9M68FZ9;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Extensions/NotificationService/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.agygo.remote.notificationservice;
+				PRODUCT_NAME = AgyGoNotificationService;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		7202901B4725E2CEBF827EA9 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				DEVELOPMENT_TEAM = RZD9M68FZ9;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Frameworks\"",
+				);
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = AgyGo/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.agygo.remote;
+				PRODUCT_NAME = "Agy Go";
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		9626C4FBD98C435AF45799D0 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				DEVELOPMENT_TEAM = RZD9M68FZ9;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.agygo.remote.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Agy Go.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Agy Go";
+			};
+			name = Debug;
+		};
+		A1A2E07A763B120F48A2C2F0 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		C817BCBA6658005ACDD10B3B /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				DEVELOPMENT_TEAM = RZD9M68FZ9;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Extensions/LiveActivityWidget/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.agygo.remote.liveactivity;
+				PRODUCT_NAME = AgyGoLiveActivityExtension;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		CC1A37256E5BC7E549FE2126 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				DEVELOPMENT_TEAM = RZD9M68FZ9;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.agygo.remote.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Agy Go.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Agy Go";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		48471F09A974E57DF3030C96 /* Build configuration list for PBXNativeTarget "AgyGoLiveActivityExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				208C7334BAFC8687DAD57CF8 /* Debug */,
+				C817BCBA6658005ACDD10B3B /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		7868763E963C785A6AB3B3FE /* Build configuration list for PBXNativeTarget "AgyGoTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				9626C4FBD98C435AF45799D0 /* Debug */,
+				CC1A37256E5BC7E549FE2126 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		891217DB454813228241C3EB /* Build configuration list for PBXNativeTarget "AgyGo" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				2E136417FBA970E6501CB72D /* Debug */,
+				7202901B4725E2CEBF827EA9 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		D0E4E95700CCA7DD07BB5054 /* Build configuration list for PBXProject "AgyGo" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A1A2E07A763B120F48A2C2F0 /* Debug */,
+				01DC8838C34462E73C0C46AF /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		EADC96AACCBA109B4EAE2FFC /* Build configuration list for PBXNativeTarget "AgyGoNotificationService" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				44BFDC14617D08C1E0CF7C53 /* Debug */,
+				676EC7B407058FD096DA6BF2 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 658B97CD1A2588DE5B5B0E98 /* Project object */;
+}

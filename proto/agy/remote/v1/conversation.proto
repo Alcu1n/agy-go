@@ -1,0 +1,91 @@
+syntax = "proto3";
+package agy.remote.v1;
+
+enum RunState {
+  RUN_STATE_UNSPECIFIED = 0;
+  RUN_STATE_IDLE = 1;
+  RUN_STATE_RUNNING = 2;
+  RUN_STATE_WAITING_APPROVAL = 3;
+  RUN_STATE_WAITING_ANSWER = 4;
+  RUN_STATE_CANCELLING = 5;
+  RUN_STATE_ERROR = 6;
+}
+
+message Project {
+  string id = 1;
+  string name = 2;
+  string root_path = 3;
+  string git_branch = 4;
+  int32 dirty_file_count = 5;
+  int64 last_active_ms = 6;
+}
+
+message Conversation {
+  string id = 1;
+  string project_id = 2;
+  string title = 3;
+  string summary = 4;
+  RunState run_state = 5;
+  string model = 6;
+  string effort = 7;
+  bool pinned = 8;
+  bool starred = 9;
+  bool archived = 10;
+  repeated string tags = 11;
+  string group_id = 12;
+  uint64 latest_sequence = 13;
+  int64 created_at_ms = 14;
+  int64 updated_at_ms = 15;
+  string source = 16; // "acp" | "desktop_mirror" | "conversation_service"
+}
+
+message ListProjectsRequest {}
+message ListProjectsResponse {
+  repeated Project projects = 1;
+}
+
+message ListConversationsRequest {
+  string project_id = 1;
+  bool include_archived = 2;
+  int32 page_size = 3;
+  string page_token = 4;
+}
+
+message ListConversationsResponse {
+  repeated Conversation conversations = 1;
+  string next_page_token = 2;
+}
+
+message CreateConversationRequest {
+  string project_id = 1;
+  string title = 2;
+  string model = 3;
+  string effort = 4;
+  string initial_prompt = 5;
+}
+
+message CreateConversationResponse {
+  Conversation conversation = 1;
+}
+
+message UpdateConversationRequest {
+  string conversation_id = 1;
+  optional string title = 2;
+  optional bool pinned = 3;
+  optional bool starred = 4;
+  optional bool archived = 5;
+  optional string model = 6;
+  optional string effort = 7;
+}
+
+message UpdateConversationResponse {
+  Conversation conversation = 1;
+}
+
+message DeleteConversationRequest {
+  string conversation_id = 1;
+}
+
+message DeleteConversationResponse {
+  bool deleted = 1;
+}

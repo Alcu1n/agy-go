@@ -1,0 +1,1451 @@
+import Foundation
+import SwiftUI
+import LocalAuthentication
+import ActivityKit
+import Speech
+import AVFoundation
+import UserNotifications
+
+/// Coalesces high-frequency streaming chunks off the main thread before delivering batched updates to SwiftUI.
+public actor StreamCoalescerActor {
+    private var buffer: [AgentEventEnvelope] = []
+    private var flushTask: Task<Void, Never>?
+    private let onBatch: @Sendable ([AgentEventEnvelope]) async -> Void
+
+    public init(onBatch: @escaping @Sendable ([AgentEventEnvelope]) async -> Void) {
+        self.onBatch = onBatch
+    }
+
+    public func enqueue(_ envelope: AgentEventEnvelope) {
+        buffer.append(envelope)
+        let isUrgent: Bool
+        switch envelope.payload {
+        case .approvalRequest, .questionPrompt, .runStateChanged, .userMessage:
+            isUrgent = true
+        default:
+            isUrgent = false
+        }
+        if isUrgent {
+            flushNow()
+            return
+        }
+        if flushTask == nil {
+            flushTask = Task {
+                try? await Task.sleep(for: .milliseconds(24))
+                self.flushNow()
+            }
+        }
+    }
+
+    private func flushNow() {
+        flushTask?.cancel()
+        flushTask = nil
+        guard !buffer.isEmpty else { return }
+        let batch = buffer
+        buffer.removeAll(keepingCapacity: true)
+        Task { await onBatch(batch) }
+    }
+}
+
+public enum AuxWorkbenchTab: String, CaseIterable, Identifiable {
+    case files = "文件"
+    case diff = "Diff"
+    case terminal = "终端"
+    case artifacts = "Artifacts"
+    case agents = "Agents"
+
+    public var id: String { rawValue }
+    public var systemImage: String {
+        switch self {
+        case .files: return "folder.fill"
+        case .diff: return "doc.text.magnifyingglass"
+        case .terminal: return "terminal"
+        case .artifacts: return "doc.richtext"
+        case .agents: return "cpu"
+        }
+    }
+}
+
+@MainActor
+@Observable
+public final class AgyAppStore {
+    // Subsystems
+    public let transport = MultipathTransport()
+    public let api = AgyAPIClient()
+    public let localStore = LocalEventStore()
+
+    // Hosts & Connection
+    public var hosts: [HostProfile] = []
+    public var activeHost: HostProfile?
+    public var handshake: HandshakeResponseModel?
+    public var isConnecting = false
+    public var bannerError: String?
+
+    // Projects & Conversations
+    public var projects: [ProjectItem] = []
+    public var activeProjectId: String?
+    public var conversations: [ConversationItem] = []
+    public var activeConversationId: String?
+    public var searchQuery: String = ""
+    public var filterRunningOnly: Bool = false
+
+    // Active Chat Stream State (fine-grained for 120Hz scrolling)
+    public var turns: [ChatTurn] = []
+    public var pendingApproval: ApprovalRequestItem?
+    public var pendingQuestion: QuestionPromptItem?
+    public var subagents: [SubagentItem] = []
+    public var activeFocusText: String = "就绪"
+    public var activeRunState: RunState = .idle
+    public var activeRunStartedAt: Date?
+    public var selectedModel: String = "Gemini 4 Neon"
+    public var selectedEffort: String = "high"
+    public var availableModels: [String] = ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Gemini Helium"]
+    public var slashCommands: [SlashCommandItem] = []
+    public var contextReferences: [ContextReference] = []
+    public var composerText: String = ""
+    public var pendingOutboxCount: Int = 0
+    public var expandedProjectIds: Set<String> = []
+
+    // Aux Workbench State
+    public var isShowingAuxSheet = false
+    public var activeAuxTab: AuxWorkbenchTab = .files
+    public var previewFileRequest: FilePreviewRequest?
+    public var workspaceDiff: WorkspaceDiffResponse?
+    public var selectedDiffFile: FileDiffResponse?
+    public var artifacts: [ArtifactItem] = []
+    public var selectedArtifactContent: (item: ArtifactItem, text: String)?
+    public var terminals: [TerminalSessionItem] = []
+    public var activeTerminalId: String?
+    public var terminalOutputLog: String = ""
+
+    // Settings & Modals
+    public var hostSettings: HostSettingsModel = .default
+    public var keepAwakeActive: Bool = false
+    public var isShowingPairingSheet = false
+    public var isShowingSettingsSheet = false
+    public var isShowingSidebarDrawer = false
+
+    // Voice input
+    public var isRecordingVoice = false
+    private var audioEngine: AVAudioEngine?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+
+    // Internal Tasks
+    private var eventStreamTask: Task<Void, Never>?
+    private var terminalStreamTask: Task<Void, Never>?
+    private var lastSeenSeqByConv: [String: UInt64] = [:]
+    private var liveActivity: Activity<AgyLiveActivityAttributes>?
+
+    public var activeProject: ProjectItem? {
+        projects.first { $0.id == activeProjectId } ?? projects.first
+    }
+
+    public var activeConversation: ConversationItem? {
+        conversations.first { $0.id == activeConversationId }
+    }
+
+    public func conversations(in projectId: String) -> [ConversationItem] {
+        conversations.filter { conv in
+            guard conv.projectId == projectId, !conv.archived else { return false }
+            if filterRunningOnly && !conv.runState.isActive { return false }
+            if !searchQuery.trimmingCharacters(in: .whitespaces).isEmpty {
+                let q = searchQuery.lowercased()
+                return conv.title.lowercased().contains(q) || conv.summary.lowercased().contains(q)
+            }
+            return true
+        }
+    }
+
+    public var archivedConversations: [ConversationItem] {
+        conversations.filter { conv in
+            guard conv.archived else { return false }
+            if !searchQuery.trimmingCharacters(in: .whitespaces).isEmpty {
+                let q = searchQuery.lowercased()
+                return conv.title.lowercased().contains(q) || conv.summary.lowercased().contains(q)
+            }
+            return true
+        }
+    }
+
+    public func toggleProjectExpanded(_ projectId: String) {
+        if expandedProjectIds.contains(projectId) {
+            expandedProjectIds.remove(projectId)
+        } else {
+            expandedProjectIds.insert(projectId)
+        }
+        AgyHaptics.selection()
+    }
+
+    public var filteredConversations: [ConversationItem] {
+        conversations.filter { conv in
+            if let pid = activeProjectId, !pid.isEmpty, conv.projectId != pid {
+                return false
+            }
+            if filterRunningOnly && !conv.runState.isActive {
+                return false
+            }
+            if !searchQuery.trimmingCharacters(in: .whitespaces).isEmpty {
+                let q = searchQuery.lowercased()
+                return conv.title.lowercased().contains(q) || conv.summary.lowercased().contains(q)
+            }
+            return true
+        }
+    }
+
+    public init() {
+        transport.setPathRecoveryHandler { [weak self] in
+            await self?.handleNetworkPathRecovered()
+        }
+        Task { await bootstrap() }
+    }
+
+    public func bootstrap() async {
+        transport.startBonjourDiscovery()
+        Task { await transport.embeddedTailscale.autoStartIfEnabled() }
+        hosts = await localStore.loadHosts()
+
+        if let first = hosts.first {
+            activeHost = first
+            conversations = await localStore.loadConversations(hostId: first.hostId)
+            if let firstConv = conversations.first {
+                await selectConversation(firstConv.id, startStream: false)
+            }
+            await connect(to: first)
+        } else {
+            #if targetEnvironment(simulator)
+            // Seamless simulator developer bootstrap: auto-connect to local agy-bridge if running on :47831
+            if await tryAutoConnectLocalBridge() {
+                return
+            }
+            #endif
+            isShowingPairingSheet = true
+        }
+    }
+
+    public func handleSceneDidBecomeActive() async {
+        await transport.embeddedTailscale.handleSceneDidBecomeActive()
+        if let host = activeHost, !transport.status.isConnected {
+            await connect(to: host)
+        }
+    }
+
+    @discardableResult
+    public func tryAutoConnectLocalBridge(
+        host: String = "127.0.0.1",
+        port: Int = 47831,
+        preferEmbeddedTailscale: Bool = false
+    ) async -> Bool {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shouldUseTailscale = preferEmbeddedTailscale
+            || (transport.embeddedTailscale.isRunning && (trimmedHost.hasSuffix(".ts.net") || trimmedHost.hasPrefix("100.")))
+
+        if shouldUseTailscale, let tsSession = transport.makeEmbeddedTailscaleSession(timeout: 8) {
+            if let qr = try? await api.fetchLocalQRPayload(host: trimmedHost, port: port, session: tsSession),
+               let profile = try? await api.pair(
+                   qr: qr,
+                   clientId: "ios_\(UUID().uuidString.prefix(8))",
+                   clientName: UIDevice.current.name,
+                   overrideHost: trimmedHost,
+                   sessionOverride: transport.makeEmbeddedTailscaleSession(pinnedSpkiSha256: qr.spkiSha256, timeout: 8)
+               ) {
+                await saveAndConnectHost(profile)
+                return true
+            }
+        }
+
+        do {
+            let qr = try await api.fetchLocalQRPayload(host: trimmedHost, port: port)
+            let profile = try await api.pair(
+                qr: qr,
+                clientId: "ios_sim_\(UIDevice.current.name)",
+                clientName: UIDevice.current.name,
+                overrideHost: trimmedHost
+            )
+            await saveAndConnectHost(profile)
+            return true
+        } catch {
+            // Fallback: if direct LAN failed but embedded Tailscale is running, retry via userspace proxy
+            if !shouldUseTailscale, let tsSession = transport.makeEmbeddedTailscaleSession(timeout: 8),
+               let qr = try? await api.fetchLocalQRPayload(host: trimmedHost, port: port, session: tsSession),
+               let profile = try? await api.pair(
+                   qr: qr,
+                   clientId: "ios_\(UUID().uuidString.prefix(8))",
+                   clientName: UIDevice.current.name,
+                   overrideHost: trimmedHost,
+                   sessionOverride: transport.makeEmbeddedTailscaleSession(pinnedSpkiSha256: qr.spkiSha256, timeout: 8)
+               ) {
+                await saveAndConnectHost(profile)
+                return true
+            }
+            return false
+        }
+    }
+
+    public func pairWithQRString(_ raw: String) async throws {
+        guard let data = raw.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8) else {
+            throw AgyAPIError.decodingError("二维码内容为空")
+        }
+        let qr = try JSONDecoder().decode(PairingQRPayload.self, from: data)
+        do {
+            let profile = try await api.pair(
+                qr: qr,
+                clientId: "ios_\(UUID().uuidString.prefix(8))",
+                clientName: UIDevice.current.name
+            )
+            await saveAndConnectHost(profile)
+        } catch {
+            // If direct LAN pairing fails while away from home, automatically retry through embedded TailscaleKit
+            if let tsSession = transport.makeEmbeddedTailscaleSession(pinnedSpkiSha256: qr.spkiSha256, timeout: 8) {
+                let profile = try await api.pair(
+                    qr: qr,
+                    clientId: "ios_\(UUID().uuidString.prefix(8))",
+                    clientName: UIDevice.current.name,
+                    overrideHost: qr.tailscaleHostname,
+                    sessionOverride: tsSession
+                )
+                await saveAndConnectHost(profile)
+            } else {
+                throw error
+            }
+        }
+        isShowingPairingSheet = false
+        AgyHaptics.success()
+    }
+
+    public func switchConnectionMode(_ mode: ConnectionModePreference) async {
+        transport.connectionMode = mode
+        if let host = activeHost {
+            await connect(to: host)
+        }
+    }
+
+    public func switchTailscaleEngine(_ engine: TailscaleEngineMode) async {
+        transport.tailscaleEngine = engine
+        if let host = activeHost,
+           transport.connectionMode == .tailscaleOnly || !transport.status.isConnected {
+            await connect(to: host)
+        }
+    }
+
+    public func saveAndConnectHost(_ profile: HostProfile) async {
+        await localStore.saveHost(profile)
+        hosts = await localStore.loadHosts()
+        activeHost = profile
+        await connect(to: profile)
+    }
+
+    public func removeHost(_ profile: HostProfile) async {
+        await localStore.removeHost(hostId: profile.hostId)
+        hosts = await localStore.loadHosts()
+        if activeHost?.hostId == profile.hostId {
+            activeHost = hosts.first
+            if let next = activeHost {
+                await connect(to: next)
+            } else {
+                eventStreamTask?.cancel()
+                projects = []
+                conversations = []
+                turns = []
+            }
+        }
+    }
+
+    public func connect(to host: HostProfile) async {
+        isConnecting = true
+        bannerError = nil
+        activeHost = host
+        let status = await transport.selectBestTrack(for: host)
+        isConnecting = false
+
+        guard status.isConnected, let baseURL = transport.activeBaseURL else {
+            bannerError = status.lastError
+            return
+        }
+
+        let session = transport.makePinnedSession(for: host)
+        do {
+            let hs: HandshakeResponseModel = try await api.rpc(
+                method: "Handshake",
+                body: ["clientId": host.hostId, "clientName": UIDevice.current.name, "protocolVersion": "1.0.0"],
+                host: host,
+                baseURL: baseURL,
+                usingRelay: transport.usingE2EERelay,
+                session: session
+            )
+            self.handshake = hs
+            self.keepAwakeActive = hs.keepAwakeEnabled
+            if !hs.availableModels.isEmpty { self.availableModels = hs.availableModels }
+            if let cmds = hs.slashCommands { self.slashCommands = cmds }
+
+            // Automatically persist the host's latest Tailscale 100.x IP discovered over Wi-Fi
+            // so switching to 5G/Tailscale later works immediately with zero manual IP entry!
+            if !hs.tailscaleHostname.isEmpty && host.tailscaleHostname != hs.tailscaleHostname {
+                var updatedHost = host
+                updatedHost.tailscaleHostname = hs.tailscaleHostname
+                self.activeHost = updatedHost
+                await localStore.saveHost(updatedHost)
+                self.hosts = await localStore.loadHosts()
+            }
+
+            struct ProjectsResp: Decodable { let projects: [ProjectItem] }
+            let projResp: ProjectsResp = try await api.rpc(
+                method: "ListProjects",
+                host: host,
+                baseURL: baseURL,
+                usingRelay: transport.usingE2EERelay,
+                session: session
+            )
+            self.projects = projResp.projects
+            if activeProjectId == nil {
+                activeProjectId = projResp.projects.first?.id
+            }
+            if expandedProjectIds.isEmpty {
+                for p in projResp.projects.prefix(3) {
+                    expandedProjectIds.insert(p.id)
+                }
+            }
+
+            await refreshConversations()
+            await refreshWorkspaceDiff()
+            await refreshHostSettings()
+            await flushOutbox()
+
+            if let targetConv = activeConversationId ?? conversations.first?.id {
+                await selectConversation(targetConv, startStream: true)
+            }
+        } catch AgyAPIError.unauthorized {
+            // Seamlessly re-authenticate on trusted LAN if bridge was reset
+            if transport.status.track == .lanBonjour,
+               let refreshed = try? await api.fetchLocalQRPayload(host: host.lanHost, port: host.lanPort),
+               let newProfile = try? await api.pair(qr: refreshed, clientId: "ios_\(UIDevice.current.name)", clientName: UIDevice.current.name) {
+                await localStore.saveHost(newProfile)
+                hosts = await localStore.loadHosts()
+                activeHost = newProfile
+                await connect(to: newProfile)
+                return
+            }
+            bannerError = AgyAPIError.unauthorized.localizedDescription
+        } catch {
+            bannerError = error.localizedDescription
+        }
+    }
+
+    private func handleNetworkPathRecovered() async {
+        guard let convId = activeConversationId else { return }
+        await flushOutbox()
+        startEventSubscription(conversationId: convId)
+    }
+
+    public func refreshConversations() async {
+        guard let host = activeHost, let baseURL = transport.activeBaseURL else { return }
+        let session = transport.makePinnedSession(for: host)
+        struct ConvListResp: Decodable { let conversations: [ConversationItem] }
+        do {
+            let resp: ConvListResp = try await api.rpc(
+                method: "ListConversations",
+                body: ["includeArchived": true],
+                host: host,
+                baseURL: baseURL,
+                usingRelay: transport.usingE2EERelay,
+                session: session
+            )
+            self.conversations = resp.conversations
+            await localStore.saveConversations(resp.conversations, hostId: host.hostId)
+        } catch AgyAPIError.unauthorized {
+            // Seamlessly re-authenticate on trusted LAN if bridge was reset
+            if transport.status.track == .lanBonjour,
+               let refreshed = try? await api.fetchLocalQRPayload(host: host.lanHost, port: host.lanPort),
+               let newProfile = try? await api.pair(qr: refreshed, clientId: "ios_\(UIDevice.current.name)", clientName: UIDevice.current.name) {
+                await localStore.saveHost(newProfile)
+                hosts = await localStore.loadHosts()
+                activeHost = newProfile
+                await connect(to: newProfile)
+                return
+            }
+            bannerError = AgyAPIError.unauthorized.localizedDescription
+        } catch {
+            bannerError = error.localizedDescription
+        }
+    }
+
+    public func createConversation(in projectId: String? = nil, title: String = "新对话", initialPrompt: String = "") async {
+        guard let host = activeHost, let baseURL = transport.activeBaseURL else { return }
+        let targetProjectId = projectId ?? activeProjectId ?? projects.first?.id ?? "outside-of-project"
+        activeProjectId = targetProjectId
+        expandedProjectIds.insert(targetProjectId)
+
+        let session = transport.makePinnedSession(for: host)
+        struct CreateResp: Decodable { let conversation: ConversationItem }
+        do {
+            let resp: CreateResp = try await api.rpc(
+                method: "CreateConversation",
+                body: [
+                    "projectId": targetProjectId,
+                    "title": title,
+                    "model": selectedModel,
+                    "effort": selectedEffort,
+                    "initialPrompt": initialPrompt
+                ],
+                host: host,
+                baseURL: baseURL,
+                usingRelay: transport.usingE2EERelay,
+                session: session
+            )
+            conversations.removeAll { $0.id == resp.conversation.id }
+            conversations.insert(resp.conversation, at: 0)
+            await localStore.saveConversations(conversations, hostId: host.hostId)
+            await selectConversation(resp.conversation.id, startStream: true)
+            AgyHaptics.lightTap()
+        } catch AgyAPIError.unauthorized {
+            // Seamlessly re-authenticate on trusted LAN if bridge was reset
+            if transport.status.track == .lanBonjour,
+               let refreshed = try? await api.fetchLocalQRPayload(host: host.lanHost, port: host.lanPort),
+               let newProfile = try? await api.pair(qr: refreshed, clientId: "ios_\(UIDevice.current.name)", clientName: UIDevice.current.name) {
+                await localStore.saveHost(newProfile)
+                hosts = await localStore.loadHosts()
+                activeHost = newProfile
+                await connect(to: newProfile)
+                return
+            }
+            bannerError = AgyAPIError.unauthorized.localizedDescription
+        } catch {
+            bannerError = error.localizedDescription
+        }
+    }
+
+    public func togglePinConversation(_ conv: ConversationItem) async {
+        await updateConversation(conv.id, fields: ["pinned": !conv.pinned])
+    }
+
+    public func toggleStarConversation(_ conv: ConversationItem) async {
+        await updateConversation(conv.id, fields: ["starred": !conv.starred])
+    }
+
+    public func toggleArchiveConversation(_ conv: ConversationItem) async {
+        let nextArchived = !conv.archived
+        // Optimistic update for snappy tactile feedback
+        if let idx = conversations.firstIndex(where: { $0.id == conv.id }) {
+            conversations[idx].archived = nextArchived
+        }
+        AgyHaptics.lightTap()
+        await updateConversation(conv.id, fields: ["archived": nextArchived])
+        if let host = activeHost {
+            await localStore.saveConversations(conversations, hostId: host.hostId)
+        }
+        if nextArchived && activeConversationId == conv.id {
+            if let nextActive = conversations.first(where: { !$0.archived }) {
+                await selectConversation(nextActive.id, startStream: true)
+            } else {
+                activeConversationId = nil
+                turns = []
+            }
+        }
+    }
+
+    public func deleteConversation(_ conv: ConversationItem) async {
+        guard let host = activeHost, let baseURL = transport.activeBaseURL else { return }
+        let session = transport.makePinnedSession(for: host)
+        struct DelResp: Decodable { let deleted: Bool }
+        _ = try? await api.rpc(
+            method: "DeleteConversation",
+            body: ["conversationId": conv.id],
+            host: host,
+            baseURL: baseURL,
+            usingRelay: transport.usingE2EERelay,
+            session: session
+        ) as DelResp
+        conversations.removeAll { $0.id == conv.id }
+        if activeConversationId == conv.id, let next = conversations.first {
+            await selectConversation(next.id, startStream: true)
+        }
+    }
+
+    private func updateConversation(_ conversationId: String, fields: [String: Any]) async {
+        guard let host = activeHost, let baseURL = transport.activeBaseURL else { return }
+        let session = transport.makePinnedSession(for: host)
+        var body = fields
+        body["conversationId"] = conversationId
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return }
+        struct UpdateResp: Decodable { let conversation: ConversationItem }
+        if let resp: UpdateResp = try? await api.rpcData(
+            method: "UpdateConversation",
+            bodyData: bodyData,
+            host: host,
+            baseURL: baseURL,
+            usingRelay: transport.usingE2EERelay,
+            session: session
+        ) {
+            if let idx = conversations.firstIndex(where: { $0.id == conversationId }) {
+                conversations[idx] = resp.conversation
+            }
+        }
+    }
+
+    public func selectConversation(_ conversationId: String, startStream: Bool = true) async {
+        activeConversationId = conversationId
+        isShowingSidebarDrawer = false
+        pendingApproval = nil
+        pendingQuestion = nil
+        subagents = []
+
+        if let conv = conversations.first(where: { $0.id == conversationId }) {
+            activeProjectId = conv.projectId
+            expandedProjectIds.insert(conv.projectId)
+            selectedModel = conv.model
+            selectedEffort = conv.effort
+            activeRunState = conv.runState
+            activeFocusText = conv.runState.displayText
+            activeRunStartedAt = conv.runState.isActive ? Date() : nil
+        }
+
+        // Instant offline-first render from SQLite WAL
+        if let host = activeHost {
+            let cached = await localStore.loadEvents(hostId: host.hostId, conversationId: conversationId)
+            rebuildTurns(from: cached)
+            lastSeenSeqByConv[conversationId] = cached.last?.sequence ?? 0
+        } else {
+            turns = []
+        }
+
+        if startStream {
+            startEventSubscription(conversationId: conversationId)
+            await refreshArtifacts()
+        }
+    }
+
+    private func startEventSubscription(conversationId: String) {
+        eventStreamTask?.cancel()
+        guard let host = activeHost, let baseURL = transport.activeBaseURL else { return }
+
+        let coalescer = StreamCoalescerActor { [weak self] batch in
+            await self?.ingestEventBatch(batch, hostId: host.hostId, expectedConvId: conversationId)
+        }
+
+        eventStreamTask = Task { [weak self] in
+            guard let self else { return }
+            var backoffSec: Double = 1.0
+            while !Task.isCancelled {
+                let afterSeq = self.lastSeenSeqByConv[conversationId] ?? 0
+                let session = self.transport.makePinnedSession(for: host)
+
+                if self.transport.usingE2EERelay {
+                    // Relay mode uses encrypted cursor polling
+                    struct EventsResp: Decodable { let events: [AgentEventEnvelope] }
+                    do {
+                        let resp: EventsResp = try await self.api.rpc(
+                            method: "GetEvents",
+                            body: ["conversationId": conversationId, "afterSequence": afterSeq],
+                            host: host,
+                            baseURL: baseURL,
+                            usingRelay: true,
+                            session: session
+                        )
+                        for evt in resp.events {
+                            await coalescer.enqueue(evt)
+                        }
+                        try? await Task.sleep(for: .milliseconds(700))
+                    } catch {
+                        try? await Task.sleep(for: .seconds(min(backoffSec, 6)))
+                        backoffSec *= 1.5
+                    }
+                    continue
+                }
+
+                do {
+                    let stream = self.api.subscribeEvents(
+                        conversationId: conversationId,
+                        afterSequence: afterSeq,
+                        host: host,
+                        baseURL: baseURL,
+                        session: session
+                    )
+                    backoffSec = 1.0
+                    for try await envelope in stream {
+                        if Task.isCancelled { break }
+                        await coalescer.enqueue(envelope)
+                    }
+                } catch {
+                    if Task.isCancelled { break }
+                    try? await Task.sleep(for: .seconds(min(backoffSec, 8)))
+                    backoffSec = min(backoffSec * 1.6, 8)
+                }
+            }
+        }
+    }
+
+    private func ingestEventBatch(_ batch: [AgentEventEnvelope], hostId: String, expectedConvId: String) async {
+        guard !batch.isEmpty else { return }
+        await localStore.appendEvents(batch, hostId: hostId)
+
+        guard activeConversationId == expectedConvId else { return }
+        for evt in batch {
+            lastSeenSeqByConv[expectedConvId] = max(lastSeenSeqByConv[expectedConvId] ?? 0, evt.sequence)
+            applySingleEvent(evt)
+        }
+        syncLiveActivityIfNeeded()
+    }
+
+    private func rebuildTurns(from events: [AgentEventEnvelope]) {
+        turns = []
+        pendingApproval = nil
+        pendingQuestion = nil
+        subagents = []
+        for evt in events {
+            applySingleEvent(evt)
+        }
+    }
+
+    private func applySingleEvent(_ evt: AgentEventEnvelope) {
+        switch evt.payload {
+        case let .userMessage(clientMsgId, text, refs):
+            // Deduplicate optimistic turn if already displayed
+            if let idx = turns.firstIndex(where: { $0.id == clientMsgId || $0.id == "user_\(evt.turnId)" }) {
+                turns[idx].isPendingOutbox = false
+                return
+            }
+            var turn = ChatTurn(id: clientMsgId.isEmpty ? "user_\(evt.sequence)" : clientMsgId, role: .user, timestampMs: evt.timestampMs)
+            turn.userText = text
+            turn.references = refs
+            turns.append(turn)
+
+        case let .thinkingDelta(delta, completed):
+            let idx = ensureAssistantTurn(turnId: evt.turnId, timestampMs: evt.timestampMs)
+            turns[idx].thinkingText += delta
+            if completed { turns[idx].thinkingCompleted = true }
+
+        case let .textDelta(delta, completed):
+            let idx = ensureAssistantTurn(turnId: evt.turnId, timestampMs: evt.timestampMs)
+            turns[idx].assistantMarkdown += delta
+            if completed { turns[idx].assistantCompleted = true }
+
+        case let .toolCall(record):
+            let idx = ensureAssistantTurn(turnId: evt.turnId, timestampMs: evt.timestampMs)
+            if let existing = turns[idx].toolCalls.firstIndex(where: { $0.callId == record.callId }) {
+                turns[idx].toolCalls[existing] = record
+            } else {
+                turns[idx].toolCalls.append(record)
+            }
+
+        case let .approvalRequest(req):
+            pendingApproval = req
+            activeRunState = .waitingApproval
+            activeFocusText = "等待审批: \(req.toolName)"
+            AgyHaptics.warning()
+
+        case let .approvalResolved(approvalId, _, _):
+            if pendingApproval?.approvalId == approvalId {
+                pendingApproval = nil
+            }
+
+        case let .questionPrompt(q):
+            pendingQuestion = q
+            activeRunState = .waitingAnswer
+            AgyHaptics.warning()
+
+        case let .questionAnswered(qId, _, _):
+            if pendingQuestion?.questionId == qId {
+                pendingQuestion = nil
+            }
+
+        case let .subagentState(sub):
+            if let idx = subagents.firstIndex(where: { $0.agentId == sub.agentId }) {
+                subagents[idx] = sub
+            } else {
+                subagents.append(sub)
+            }
+
+        case .artifactUpdated:
+            Task { await refreshArtifacts() }
+
+        case .diffSummary:
+            Task { await refreshWorkspaceDiff() }
+
+        case let .runStateChanged(state, focus, errMsg):
+            activeRunState = state
+            activeFocusText = focus.isEmpty ? state.displayText : focus
+            if state == .running {
+                if activeRunStartedAt == nil { activeRunStartedAt = Date() }
+            } else if state == .idle || state == .error {
+                activeRunStartedAt = nil
+            }
+            if let idx = conversations.firstIndex(where: { $0.id == evt.conversationId }) {
+                conversations[idx].runState = state
+                conversations[idx].updatedAtMs = evt.timestampMs
+            }
+            if state == .idle {
+                AgyHaptics.success()
+                Task { await refreshConversations() }
+            } else if let errMsg, !errMsg.isEmpty {
+                bannerError = errMsg
+                AgyHaptics.error()
+            }
+
+        case .unknown:
+            break
+        }
+    }
+
+    private func ensureAssistantTurn(turnId: String, timestampMs: Int64) -> Int {
+        // Coalesce consecutive assistant steps (thinking, tool calls, final text) into a single clean assistant turn
+        // until the next user message arrives — eliminating fragmented duplicate assistant headers.
+        if let lastIdx = turns.indices.last, turns[lastIdx].role == .assistant {
+            return lastIdx
+        }
+        let id = "asst_\(turnId)"
+        turns.append(ChatTurn(id: id, role: .assistant, timestampMs: timestampMs))
+        return turns.count - 1
+    }
+
+    // MARK: - User Actions
+
+    public func sendCurrentPrompt() async {
+        let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if activeConversationId == nil {
+            await createConversation(title: String(trimmed.prefix(28)))
+        }
+        guard let convId = activeConversationId, let host = activeHost else { return }
+
+        let clientMsgId = "msg_\(UUID().uuidString.lowercased())"
+        let refs = contextReferences
+        composerText = ""
+        contextReferences = []
+        bannerError = nil
+        AgyHaptics.mediumTap()
+
+        // Immediate tactile & visual feedback: show Live Execution Pulse at 0ms
+        activeRunState = .running
+        activeRunStartedAt = Date()
+        activeFocusText = "正在派发至 \(selectedModel)..."
+        if let idx = conversations.firstIndex(where: { $0.id == convId }) {
+            conversations[idx].runState = .running
+            if conversations[idx].title == "新对话" {
+                conversations[idx].title = String(trimmed.prefix(34))
+            }
+        }
+
+        // Optimistic render + Outbox persistence
+        let draft = OutboxDraft(
+            clientMsgId: clientMsgId,
+            conversationId: convId,
+            text: trimmed,
+            references: refs,
+            createdAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+        var optimistic = ChatTurn(id: clientMsgId, role: .user, timestampMs: draft.createdAtMs)
+        optimistic.userText = trimmed
+        optimistic.references = refs
+        optimistic.isPendingOutbox = true
+        turns.append(optimistic)
+
+        await localStore.enqueueOutbox(draft, hostId: host.hostId)
+        await flushOutbox()
+    }
+
+    public func flushOutbox() async {
+        guard let host = activeHost, let baseURL = transport.activeBaseURL, transport.status.isConnected else {
+            if let host = activeHost {
+                pendingOutboxCount = await localStore.loadOutbox(hostId: host.hostId).count
+            }
+            return
+        }
+        let drafts = await localStore.loadOutbox(hostId: host.hostId)
+        pendingOutboxCount = drafts.count
+        let session = transport.makePinnedSession(for: host)
+        struct SendResp: Decodable { let accepted: Bool }
+
+        for draft in drafts {
+            do {
+                let refDicts = draft.references.map { [
+                    "kind": $0.kind,
+                    "value": $0.value,
+                    "displayLabel": $0.displayLabel
+                ] }
+                let _: SendResp = try await api.rpc(
+                    method: "SendPrompt",
+                    body: [
+                        "conversationId": draft.conversationId,
+                        "clientMsgId": draft.clientMsgId,
+                        "text": draft.text,
+                        "model": selectedModel,
+                        "effort": selectedEffort,
+                        "references": refDicts
+                    ],
+                    host: host,
+                    baseURL: baseURL,
+                    usingRelay: transport.usingE2EERelay,
+                    session: session
+                )
+                await localStore.removeOutbox(clientMsgId: draft.clientMsgId)
+                if let idx = turns.firstIndex(where: { $0.id == draft.clientMsgId }) {
+                    turns[idx].isPendingOutbox = false
+                }
+            } catch {
+                bannerError = "离线队列待重试：\(error.localizedDescription)"
+                break
+            }
+        }
+        pendingOutboxCount = await localStore.loadOutbox(hostId: host.hostId).count
+    }
+
+    public func cancelActiveRun() async {
+        guard let convId = activeConversationId, let host = activeHost, let baseURL = transport.activeBaseURL else { return }
+        let session = transport.makePinnedSession(for: host)
+        struct CancelResp: Decodable { let cancelled: Bool }
+        _ = try? await api.rpc(
+            method: "CancelRun",
+            body: ["conversationId": convId],
+            host: host,
+            baseURL: baseURL,
+            usingRelay: transport.usingE2EERelay,
+            session: session
+        ) as CancelResp
+        AgyHaptics.mediumTap()
+    }
+
+    public func submitApproval(decision: ApprovalDecision, reason: String = "") async {
+        guard let approval = pendingApproval,
+              let convId = activeConversationId,
+              let host = activeHost,
+              let baseURL = transport.activeBaseURL else { return }
+
+        var biometricOK = false
+        if approval.requireBiometric && decision != .deny {
+            biometricOK = await authenticateBiometrics(reason: "确认高危操作：\(approval.commandOrTarget.prefix(64))")
+            guard biometricOK else {
+                bannerError = "生物识别验证未通过，已取消批准"
+                AgyHaptics.error()
+                return
+            }
+        }
+
+        let session = transport.makePinnedSession(for: host)
+        struct ApprovalResp: Decodable { let accepted: Bool }
+        do {
+            let _: ApprovalResp = try await api.rpc(
+                method: "SubmitApproval",
+                body: [
+                    "conversationId": convId,
+                    "approvalId": approval.approvalId,
+                    "decision": decision.rawValue,
+                    "reason": reason,
+                    "biometricVerified": biometricOK
+                ],
+                host: host,
+                baseURL: baseURL,
+                usingRelay: transport.usingE2EERelay,
+                session: session
+            )
+            pendingApproval = nil
+            AgyHaptics.success()
+        } catch AgyAPIError.unauthorized {
+            // Seamlessly re-authenticate on trusted LAN if bridge was reset
+            if transport.status.track == .lanBonjour,
+               let refreshed = try? await api.fetchLocalQRPayload(host: host.lanHost, port: host.lanPort),
+               let newProfile = try? await api.pair(qr: refreshed, clientId: "ios_\(UIDevice.current.name)", clientName: UIDevice.current.name) {
+                await localStore.saveHost(newProfile)
+                hosts = await localStore.loadHosts()
+                activeHost = newProfile
+                await connect(to: newProfile)
+                return
+            }
+            bannerError = AgyAPIError.unauthorized.localizedDescription
+        } catch {
+            bannerError = error.localizedDescription
+        }
+    }
+
+    public func answerQuestion(selectedIds: [String], customText: String) async {
+        guard let question = pendingQuestion,
+              let convId = activeConversationId,
+              let host = activeHost,
+              let baseURL = transport.activeBaseURL else { return }
+        let session = transport.makePinnedSession(for: host)
+        struct AnsResp: Decodable { let accepted: Bool }
+        _ = try? await api.rpc(
+            method: "AnswerQuestion",
+            body: [
+                "conversationId": convId,
+                "questionId": question.questionId,
+                "selectedOptionIds": selectedIds,
+                "customText": customText
+            ],
+            host: host,
+            baseURL: baseURL,
+            usingRelay: transport.usingE2EERelay,
+            session: session
+        ) as AnsResp
+        pendingQuestion = nil
+        AgyHaptics.success()
+    }
+
+    private func authenticateBiometrics(reason: String) async -> Bool {
+        let context = LAContext()
+        var error: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
+            return true // Simulator without enrolled biometrics
+        }
+        return await withCheckedContinuation { continuation in
+            context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, _ in
+                continuation.resume(returning: success)
+            }
+        }
+    }
+
+    // MARK: - Auxiliary Workbench (Diff / Terminal / Artifacts / Context Search)
+
+    public func refreshWorkspaceDiff() async {
+        guard let host = activeHost, let baseURL = transport.activeBaseURL else { return }
+        let session = transport.makePinnedSession(for: host)
+        if let diff: WorkspaceDiffResponse = try? await api.rpc(
+            method: "GetWorkspaceDiff",
+            body: ["projectId": activeProjectId ?? projects.first?.id ?? ""],
+            host: host,
+            baseURL: baseURL,
+            usingRelay: transport.usingE2EERelay,
+            session: session
+        ) {
+            self.workspaceDiff = diff
+        }
+    }
+
+    public func loadFileDiff(path: String) async {
+        guard let host = activeHost, let baseURL = transport.activeBaseURL else { return }
+        let session = transport.makePinnedSession(for: host)
+        if let resp: FileDiffResponse = try? await api.rpc(
+            method: "GetFileDiff",
+            body: ["projectId": activeProjectId ?? projects.first?.id ?? "", "filePath": path],
+            host: host,
+            baseURL: baseURL,
+            usingRelay: transport.usingE2EERelay,
+            session: session
+        ) {
+            self.selectedDiffFile = resp
+        }
+    }
+
+    public func quoteDiffLineToComposer(filePath: String, lineNumber: Int) {
+        let ref = ContextReference(kind: "file", value: "\(filePath):L\(lineNumber)", displayLabel: "@\(URL(fileURLWithPath: filePath).lastPathComponent):L\(lineNumber)")
+        if !contextReferences.contains(ref) {
+            contextReferences.append(ref)
+        }
+        isShowingAuxSheet = false
+        AgyHaptics.lightTap()
+    }
+
+    public func searchContext(query: String, category: String = "all") async -> [ContextSearchItem] {
+        guard let host = activeHost, let baseURL = transport.activeBaseURL else { return [] }
+        let session = transport.makePinnedSession(for: host)
+        struct SearchResp: Decodable { let items: [ContextSearchItem] }
+        let resp: SearchResp? = try? await api.rpc(
+            method: "SearchWorkspaceContext",
+            body: [
+                "projectId": activeProjectId ?? projects.first?.id ?? "",
+                "query": query,
+                "category": category
+            ],
+            host: host,
+            baseURL: baseURL,
+            usingRelay: transport.usingE2EERelay,
+            session: session
+        )
+        return resp?.items ?? []
+    }
+
+    public func refreshArtifacts() async {
+        guard let convId = activeConversationId, let host = activeHost, let baseURL = transport.activeBaseURL else { return }
+        let session = transport.makePinnedSession(for: host)
+        struct ArtResp: Decodable { let artifacts: [ArtifactItem] }
+        if let resp: ArtResp = try? await api.rpc(
+            method: "ListArtifacts",
+            body: ["conversationId": convId],
+            host: host,
+            baseURL: baseURL,
+            usingRelay: transport.usingE2EERelay,
+            session: session
+        ) {
+            self.artifacts = resp.artifacts
+        }
+    }
+
+    public func openArtifact(_ item: ArtifactItem) async {
+        guard let convId = activeConversationId, let host = activeHost, let baseURL = transport.activeBaseURL else { return }
+        let session = transport.makePinnedSession(for: host)
+        struct ReadResp: Decodable { let artifact: ArtifactItem; let contentUtf8: String }
+        if let resp: ReadResp = try? await api.rpc(
+            method: "ReadArtifact",
+            body: ["conversationId": convId, "artifactId": item.id],
+            host: host,
+            baseURL: baseURL,
+            usingRelay: transport.usingE2EERelay,
+            session: session
+        ) {
+            self.selectedArtifactContent = (resp.artifact, resp.contentUtf8)
+        }
+    }
+
+    public func loadTerminals() async {
+        guard let host = activeHost, let baseURL = transport.activeBaseURL else { return }
+        let session = transport.makePinnedSession(for: host)
+        struct TermResp: Decodable { let terminals: [TerminalSessionItem] }
+        if let resp: TermResp = try? await api.rpc(
+            method: "ListTerminals",
+            body: ["projectId": activeProjectId ?? projects.first?.id ?? ""],
+            host: host,
+            baseURL: baseURL,
+            usingRelay: transport.usingE2EERelay,
+            session: session
+        ) {
+            self.terminals = resp.terminals
+            if let first = resp.terminals.first, activeTerminalId == nil {
+                attachTerminal(first.id)
+            }
+        }
+    }
+
+    public func createTerminal() async {
+        guard let host = activeHost, let baseURL = transport.activeBaseURL else { return }
+        let session = transport.makePinnedSession(for: host)
+        struct CreateTermResp: Decodable { let terminal: TerminalSessionItem }
+        if let resp: CreateTermResp = try? await api.rpc(
+            method: "CreateTerminal",
+            body: ["projectId": activeProjectId ?? projects.first?.id ?? "", "cols": 72, "rows": 24],
+            host: host,
+            baseURL: baseURL,
+            usingRelay: transport.usingE2EERelay,
+            session: session
+        ) {
+            terminals.append(resp.terminal)
+            attachTerminal(resp.terminal.id)
+        }
+    }
+
+    public func attachTerminal(_ terminalId: String) {
+        activeTerminalId = terminalId
+        terminalOutputLog = ""
+        terminalStreamTask?.cancel()
+        guard let host = activeHost, let baseURL = transport.activeBaseURL, !transport.usingE2EERelay else { return }
+        let session = transport.makePinnedSession(for: host)
+        terminalStreamTask = Task { [weak self] in
+            guard let self else { return }
+            let stream = self.api.subscribeTerminal(terminalId: terminalId, afterSeq: 0, host: host, baseURL: baseURL, session: session)
+            do {
+                for try await chunk in stream {
+                    if Task.isCancelled { break }
+                    self.terminalOutputLog += chunk.text
+                    if self.terminalOutputLog.count > 40_000 {
+                        self.terminalOutputLog = String(self.terminalOutputLog.suffix(30_000))
+                    }
+                }
+            } catch {
+                // ignore cancellation
+            }
+        }
+    }
+
+    public func sendTerminalInput(_ text: String) async {
+        guard let termId = activeTerminalId, let host = activeHost, let baseURL = transport.activeBaseURL else { return }
+        let session = transport.makePinnedSession(for: host)
+        struct OkResp: Decodable { let ok: Bool }
+        _ = try? await api.rpc(
+            method: "WriteTerminal",
+            body: ["terminalId": termId, "data": text],
+            host: host,
+            baseURL: baseURL,
+            usingRelay: transport.usingE2EERelay,
+            session: session
+        ) as OkResp
+    }
+
+    public func sendTerminalSignal(_ signal: String) async {
+        guard let termId = activeTerminalId, let host = activeHost, let baseURL = transport.activeBaseURL else { return }
+        let session = transport.makePinnedSession(for: host)
+        struct OkResp: Decodable { let ok: Bool }
+        _ = try? await api.rpc(
+            method: "SignalTerminal",
+            body: ["terminalId": termId, "signal": signal],
+            host: host,
+            baseURL: baseURL,
+            usingRelay: transport.usingE2EERelay,
+            session: session
+        ) as OkResp
+    }
+
+    // MARK: - Workspace File Browser & Universal Preview
+
+    public func openFilePreview(
+        path: String,
+        title: String? = nil,
+        startLine: Int? = nil,
+        endLine: Int? = nil
+    ) {
+        let cleaned = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        previewFileRequest = FilePreviewRequest(
+            path: cleaned,
+            displayTitle: title ?? URL(fileURLWithPath: cleaned).lastPathComponent,
+            highlightStartLine: startLine,
+            highlightEndLine: endLine
+        )
+        AgyHaptics.lightTap()
+    }
+
+    @discardableResult
+    public func handleFilePreviewURL(_ url: URL) -> Bool {
+        guard let req = FilePreviewRequest.from(url: url) else { return false }
+        previewFileRequest = req
+        AgyHaptics.lightTap()
+        return true
+    }
+
+    public func listDirectory(relativePath: String = "", includeHidden: Bool = false) async -> [WorkspaceFileEntry] {
+        guard let host = activeHost, let baseURL = transport.activeBaseURL else { return [] }
+        let session = transport.makePinnedSession(for: host)
+        struct DirResp: Decodable { let entries: [WorkspaceFileEntry] }
+        let projectId = activeProjectId ?? projects.first?.id ?? ""
+        if let resp: DirResp = try? await api.rpc(
+            method: "ListDirectory",
+            body: [
+                "projectId": projectId,
+                "relativePath": relativePath,
+                "includeHidden": includeHidden
+            ],
+            host: host,
+            baseURL: baseURL,
+            usingRelay: transport.usingE2EERelay,
+            session: session
+        ) {
+            return resp.entries
+        }
+        return []
+    }
+
+    public func searchFiles(query: String) async -> [WorkspaceFileEntry] {
+        guard let host = activeHost, let baseURL = transport.activeBaseURL else { return [] }
+        let session = transport.makePinnedSession(for: host)
+        struct SearchResp: Decodable { let entries: [WorkspaceFileEntry] }
+        let projectId = activeProjectId ?? projects.first?.id ?? ""
+        if let resp: SearchResp = try? await api.rpc(
+            method: "SearchFiles",
+            body: ["projectId": projectId, "query": query],
+            host: host,
+            baseURL: baseURL,
+            usingRelay: transport.usingE2EERelay,
+            session: session
+        ) {
+            return resp.entries
+        }
+        return []
+    }
+
+    public func readFilePreview(path: String) async throws -> FilePreviewPayload {
+        guard let host = activeHost, let baseURL = transport.activeBaseURL else {
+            throw AgyAPIError.notConnected
+        }
+        let session = transport.makePinnedSession(for: host)
+        let projectId = activeProjectId ?? projects.first?.id ?? ""
+        var body: [String: Any] = ["projectId": projectId, "filePath": path]
+        if let convId = activeConversationId {
+            body["conversationId"] = convId
+        }
+        return try await api.rpc(
+            method: "ReadFile",
+            body: body,
+            host: host,
+            baseURL: baseURL,
+            usingRelay: transport.usingE2EERelay,
+            session: session
+        )
+    }
+
+    /// Fetches raw file bytes + MIME type through the active Multipath transport (supports LAN SPKI & embedded TailscaleKit).
+    /// Used by `LiveHTMLWebView`'s custom `WKURLSchemeHandler` so HTML pages load relative CSS/JS/images seamlessly.
+    public func fetchRawFileData(path: String, projectId: String? = nil) async throws -> (Data, String) {
+        guard let host = activeHost, let baseURL = transport.activeBaseURL else {
+            throw AgyAPIError.notConnected
+        }
+        let effectiveProject = projectId ?? activeProjectId ?? projects.first?.id ?? ""
+
+        if transport.usingE2EERelay {
+            // E2EE Relay mode falls back to encrypted ReadFile RPC
+            let preview = try await readFilePreview(path: path)
+            if let b64 = preview.base64Content, let data = Data(base64Encoded: b64) {
+                return (data, preview.mimeType)
+            }
+            return (Data((preview.textContent ?? "").utf8), preview.mimeType)
+        }
+
+        var comps = URLComponents(url: baseURL.appendingPathComponent("v1/files/raw"), resolvingAgainstBaseURL: false)
+        var items = [
+            URLQueryItem(name: "projectId", value: effectiveProject),
+            URLQueryItem(name: "path", value: path)
+        ]
+        if let convId = activeConversationId {
+            items.append(URLQueryItem(name: "conversationId", value: convId))
+        }
+        comps?.queryItems = items
+        guard let url = comps?.url else { throw AgyAPIError.notConnected }
+
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(host.authToken)", forHTTPHeaderField: "Authorization")
+        let session = transport.makePinnedSession(for: host)
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw AgyAPIError.serverError("无法加载资源：\(path)")
+        }
+        let mime = http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
+        return (data, mime)
+    }
+
+    // MARK: - Host Settings
+
+    public func refreshHostSettings() async {
+        guard let host = activeHost, let baseURL = transport.activeBaseURL else { return }
+        let session = transport.makePinnedSession(for: host)
+        struct SettingsResp: Decodable { let settings: HostSettingsModel; let keepAwakeActive: Bool }
+        if let resp: SettingsResp = try? await api.rpc(
+            method: "GetHostSettings",
+            host: host,
+            baseURL: baseURL,
+            usingRelay: transport.usingE2EERelay,
+            session: session
+        ) {
+            self.hostSettings = resp.settings
+            self.keepAwakeActive = resp.keepAwakeActive
+        }
+    }
+
+    public func saveHostSettings(forceKeepAwake: Bool? = nil) async {
+        guard let host = activeHost, let baseURL = transport.activeBaseURL else { return }
+        let session = transport.makePinnedSession(for: host)
+        guard let data = try? JSONEncoder().encode(hostSettings),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        var body: [String: Any] = ["settings": dict]
+        if let forceKeepAwake { body["forceKeepAwake"] = forceKeepAwake }
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return }
+        struct SettingsResp: Decodable { let settings: HostSettingsModel; let keepAwakeActive: Bool }
+        if let resp: SettingsResp = try? await api.rpcData(
+            method: "UpdateHostSettings",
+            bodyData: bodyData,
+            host: host,
+            baseURL: baseURL,
+            usingRelay: transport.usingE2EERelay,
+            session: session
+        ) {
+            self.hostSettings = resp.settings
+            self.keepAwakeActive = resp.keepAwakeActive
+        }
+    }
+
+    // MARK: - Live Activities & Voice Input
+
+    private func syncLiveActivityIfNeeded() {
+        guard ActivityAuthorizationInfo().areActivitiesEnabled,
+              let conv = activeConversation,
+              let host = activeHost else { return }
+
+        let state = AgyLiveActivityAttributes.ContentState(
+            status: pendingApproval != nil ? "approval" : (activeRunState.isActive ? "running" : "idle"),
+            focusText: activeFocusText,
+            activeToolName: turns.last?.toolCalls.last?.toolName,
+            transportLabel: transport.status.rttMs.map { "\(transport.status.track.badgeTitle) \($0)ms" } ?? transport.status.track.badgeTitle,
+            pendingApprovalCount: pendingApproval != nil ? 1 : 0,
+            updatedAt: Date()
+        )
+
+        let existingId = liveActivity?.id
+        if activeRunState.isActive || pendingApproval != nil {
+            if let existingId {
+                Task.detached {
+                    if let target = Activity<AgyLiveActivityAttributes>.activities.first(where: { $0.id == existingId }) {
+                        await target.update(ActivityContent(state: state, staleDate: nil))
+                    }
+                }
+            } else {
+                let attrs = AgyLiveActivityAttributes(
+                    conversationId: conv.id,
+                    projectName: activeProject?.name ?? "Workspace",
+                    conversationTitle: conv.title,
+                    hostName: host.hostName
+                )
+                liveActivity = try? Activity.request(
+                    attributes: attrs,
+                    content: ActivityContent(state: state, staleDate: nil)
+                )
+            }
+        } else if let existingId {
+            Task.detached {
+                if let target = Activity<AgyLiveActivityAttributes>.activities.first(where: { $0.id == existingId }) {
+                    await target.update(ActivityContent(state: state, staleDate: Date().addingTimeInterval(120)))
+                }
+            }
+        }
+    }
+
+    public func toggleVoiceDictation() {
+        if isRecordingVoice {
+            stopVoiceDictation()
+            return
+        }
+        SFSpeechRecognizer.requestAuthorization { [weak self] auth in
+            Task { @MainActor [weak self] in
+                guard let self, auth == .authorized else {
+                    self?.bannerError = "请在系统设置中授权语音识别权限"
+                    return
+                }
+                self.startVoiceDictation()
+            }
+        }
+    }
+
+    private func startVoiceDictation() {
+        let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")) ?? SFSpeechRecognizer()
+        guard let recognizer, recognizer.isAvailable else { return }
+        let engine = AVAudioEngine()
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        self.audioEngine = engine
+        self.recognitionRequest = request
+
+        let audioSession = AVAudioSession.sharedInstance()
+        try? audioSession.setCategory(.record, mode: .measurement, options: .duckOthers)
+        try? audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+
+        let inputNode = engine.inputNode
+        let format = inputNode.outputFormat(forBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            request.append(buffer)
+        }
+        engine.prepare()
+        do {
+            try engine.start()
+            isRecordingVoice = true
+            AgyHaptics.mediumTap()
+            recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if let result {
+                        self.composerText = result.bestTranscription.formattedString
+                    }
+                    if error != nil || (result?.isFinal ?? false) {
+                        self.stopVoiceDictation()
+                    }
+                }
+            }
+        } catch {
+            stopVoiceDictation()
+        }
+    }
+
+    public func stopVoiceDictation() {
+        audioEngine?.stop()
+        audioEngine?.inputNode.removeTap(onBus: 0)
+        recognitionRequest?.endAudio()
+        recognitionTask?.cancel()
+        audioEngine = nil
+        recognitionRequest = nil
+        recognitionTask = nil
+        isRecordingVoice = false
+    }
+}

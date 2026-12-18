@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_CN</string>
+	<key>CFBundleDisplayName</key>
+	<string>Agy Go</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>agygo</string>
+			</array>
+		</dict>
+	</array>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>UIStatusBarHidden</key>
+	<true/>
+	<key>UIViewControllerBasedStatusBarAppearance</key>
+	<false/>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<!-- IMPORTANT: Do NOT add NSAllowsLocalNetworking alongside NSAllowsArbitraryLoads!
+		     In iOS 10+, presence of NSAllowsLocalNetworking causes iOS to IGNORE NSAllowsArbitraryLoads
+		     and block RFC6598 Tailscale CGNAT (100.64.0.0/10) and *.ts.net HTTP with URLError -1022. -->
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>tailscale</string>
+	</array>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_agy-remote._tcp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Agy Go 需要访问本地网络以通过 Bonjour 自动发现并直连同一局域网内的 Antigravity 开发机。</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Agy Go 需要相机权限以扫描宿主机配对二维码或拍摄代码/报错截图。</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Agy Go 在执行高危终端命令审批前使用面容 ID 进行二次安全确认。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Agy Go 使用麦克风实现随时随地的语音编程指令输入。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Agy Go 使用端侧语音识别将口述需求实时转为开发指令。</string>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<true/>
+	</dict>
+	<key>UILaunchScreen</key>
+	<dict/>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+</dict>
+</plist>

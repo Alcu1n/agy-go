@@ -1,0 +1,10 @@
+{
+  "name": "agy-relay-edge",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Zero-Knowledge E2EE Relay & APNs Push Dispatcher for Agy Go",
+  "scripts": {
+    "start": "node src/server.ts",
+    "test": "node --test test/relay.test.ts"
+  }
+}

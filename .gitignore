@@ -1,0 +1,46 @@
+# macOS & Editor
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Xcode & Swift
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+.build/
+.swiftpm/
+macos-menubar/.build/
+
+# Node / JS / Cloudflare
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+.wrangler/
+dist/
+coverage/
+
+# Local Runtime State & Secrets
+.env
+.env.*
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.pem
+*.key
+*.p12
+*.mobileprovision
+
+# Upstream build cache (prebuilt xcframework is checked in under ios-app/Frameworks/)
+third_party/libtailscale/

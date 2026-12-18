@@ -1,0 +1,235 @@
+import XCTest
+import CryptoKit
+import TailscaleKit
+@testable import Agy_Go
+
+final class AgyGoTests: XCTestCase {
+    func testE2EECryptoRoundtrip() throws {
+        let hostKey = Curve25519.KeyAgreement.PrivateKey()
+        let clientKey = Curve25519.KeyAgreement.PrivateKey()
+
+        let message = Data("{\"method\":\"SendPrompt\",\"text\":\"refactor diff viewer\"}".utf8)
+        let box = try AgyE2EECrypto.encrypt(
+            plaintext: message,
+            privateKey: clientKey,
+            peerPublicKeyBase64: hostKey.publicKey.rawRepresentation.base64EncodedString()
+        )
+        let decrypted = try AgyE2EECrypto.decrypt(
+            box: box,
+            privateKey: hostKey,
+            peerPublicKeyBase64: clientKey.publicKey.rawRepresentation.base64EncodedString()
+        )
+        XCTAssertEqual(decrypted, message)
+    }
+
+    func testLocalEventStoreCursorAndOutbox() async {
+        let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("agy_test_\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+
+        let store = LocalEventStore(databaseURL: tmpURL)
+        let evt1 = AgentEventEnvelope(
+            sequence: 10,
+            timestampMs: 1000,
+            conversationId: "conv_1",
+            turnId: "t1",
+            payload: .textDelta(delta: "Hello ", completed: false)
+        )
+        let evt2 = AgentEventEnvelope(
+            sequence: 11,
+            timestampMs: 1001,
+            conversationId: "conv_1",
+            turnId: "t1",
+            payload: .textDelta(delta: "World", completed: true)
+        )
+        await store.appendEvents([evt1, evt2], hostId: "host_1")
+        let lastSeq = await store.lastSeenSequence(hostId: "host_1", conversationId: "conv_1")
+        XCTAssertEqual(lastSeq, 11)
+
+        let loaded = await store.loadEvents(hostId: "host_1", conversationId: "conv_1")
+        XCTAssertEqual(loaded.count, 2)
+
+        let draft = OutboxDraft(clientMsgId: "m1", conversationId: "conv_1", text: "offline test", references: [], createdAtMs: 2000)
+        await store.enqueueOutbox(draft, hostId: "host_1")
+        let pending = await store.loadOutbox(hostId: "host_1")
+        XCTAssertEqual(pending.count, 1)
+        await store.removeOutbox(clientMsgId: "m1")
+        let cleared = await store.loadOutbox(hostId: "host_1")
+        XCTAssertTrue(cleared.isEmpty)
+    }
+
+    func testMarkdownBlockParserSplitsCodeTablesAndLists() {
+        let md = """
+        ### 架构验证
+        - 支持局域网直连
+        - 支持 Tailscale
+
+        ```swift
+        let x = 42
+        ```
+
+        | Track | RTT |
+        | :--- | ---: |
+        | LAN | 3ms |
+        """
+        let blocks = MarkdownBlockParser.parse(md, turnPrefix: "t1")
+        XCTAssertEqual(blocks.count, 4)
+        if case .heading(let level, _) = blocks[0].kind {
+            XCTAssertEqual(level, 3)
+        } else {
+            XCTFail("Expected heading")
+        }
+        if case .bulletList(let items) = blocks[1].kind {
+            XCTAssertEqual(items.count, 2)
+        } else {
+            XCTFail("Expected bullet list")
+        }
+        if case .codeBlock(let lang, _) = blocks[2].kind {
+            XCTAssertEqual(lang, "swift")
+        } else {
+            XCTFail("Expected code block")
+        }
+        if case .table(let headers, let rows) = blocks[3].kind {
+            XCTAssertEqual(headers, ["Track", "RTT"])
+            XCTAssertEqual(rows.count, 1)
+        } else {
+            XCTFail("Expected table")
+        }
+    }
+
+    func testUnifiedDiffParserTracksLineNumbers() {
+        let diff = """
+        --- a/Foo.swift
+        +++ b/Foo.swift
+        @@ -10,3 +10,4 @@
+         let a = 1
+        -let b = 2
+        +let b = 3
+        +let c = 4
+        """
+        let parsed = UnifiedDiffParser.parse(diff)
+        XCTAssertEqual(parsed.count, 5)
+        XCTAssertEqual(parsed[0].kind, .hunkHeader)
+        XCTAssertEqual(parsed[2].kind, .removed)
+        XCTAssertEqual(parsed[2].oldNumber, 11)
+        XCTAssertEqual(parsed[3].kind, .added)
+        XCTAssertEqual(parsed[3].newNumber, 11)
+        XCTAssertEqual(parsed[4].newNumber, 12)
+    }
+
+    func testAnsiTerminalRendererStripsEscapesCleanly() {
+        let raw = "\u{001B}[1m\u{001B}[7m%\u{001B}[27m\u{001B}[0malcuin@mac Agy Go % \u{001B}[K\u{001B}[?2004hls -la\r\nREADME.md"
+        let clean = AnsiTerminalRenderer.render(raw)
+        XCTAssertFalse(clean.contains("[1m"))
+        XCTAssertFalse(clean.contains("[?2004h"))
+        XCTAssertTrue(clean.contains("alcuin@mac Agy Go % ls -la\nREADME.md"))
+    }
+
+    @MainActor
+    func testEmbeddedTailscaleNodeStartsLoopbackAndAppliesProxy() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agy_tsnet_test_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        XCTAssertEqual(EmbeddedTailscaleManager.sanitizeHostname("小莱 iPhone 16 Pro!"), "iphone-16-pro")
+
+        let config = TailscaleKit.Configuration(
+            hostName: "agy-go-unit-test",
+            path: tmpDir.path,
+            authKey: nil,
+            controlURL: kDefaultControlURL,
+            ephemeral: true
+        )
+        let node = try TailscaleNode(config: config, logger: nil)
+        defer {
+            Task { try? await node.close() }
+        }
+
+        let loopback = try await node.loopback()
+        XCTAssertFalse(loopback.address.isEmpty)
+        XCTAssertNotNil(loopback.ip)
+        XCTAssertNotNil(loopback.port)
+        XCTAssertFalse(loopback.proxyCredential.isEmpty)
+
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        let applied = EmbeddedTailscaleManager.applyLoopbackProxy(loopback, to: sessionConfig)
+        XCTAssertTrue(applied)
+        XCTAssertEqual(sessionConfig.proxyConfigurations.count, 1)
+
+        // Verify in-memory LocalAPI statusJSON works cleanly without network login
+        let statusData = try await node.statusJSON()
+        let status = try JSONDecoder().decode(IpnState.Status.self, from: statusData)
+        XCTAssertFalse(status.Version.isEmpty)
+    }
+
+    @MainActor
+    func testVariableBlurActivatesNativeCoreAnimationFilter() {
+        let blurView = VariableBlurUIView(maxBlurRadius: 24, direction: .blurredBottomClearTop, startOffset: 0.06)
+        XCTAssertTrue(blurView.isUsingNativeVariableBlur, "Native CAFilter(variableBlur) should be active on iOS backdrop layer")
+        for subview in blurView.subviews.dropFirst() {
+            XCTAssertTrue(subview.isHidden || subview.alpha == 0)
+        }
+    }
+
+    func testFilePreviewRequestParsesFileAndAgyFileLineAnchors() throws {
+        let fileURL = try XCTUnwrap(URL(string: "file:///Volumes/DevSSD/Coding/Agy%20Go/ios-app/AgyGo/Features/ChatCanvas/ChatCanvasView.swift#L45-L60"))
+        let req1 = try XCTUnwrap(FilePreviewRequest.from(url: fileURL))
+        XCTAssertTrue(req1.path.hasSuffix("ChatCanvasView.swift"))
+        XCTAssertEqual(req1.highlightStartLine, 45)
+        XCTAssertEqual(req1.highlightEndLine, 60)
+
+        let agyURL = try XCTUnwrap(URL(string: "agyfile://open?path=bridge-node/src/server.ts%23L12"))
+        let req2 = try XCTUnwrap(FilePreviewRequest.from(url: agyURL))
+        XCTAssertEqual(req2.path, "bridge-node/src/server.ts")
+        XCTAssertEqual(req2.highlightStartLine, 12)
+        XCTAssertEqual(req2.highlightEndLine, 12)
+    }
+
+    @MainActor
+    func testMultipathOfficialTailscaleModeConnectsWithoutIfaddrsGating() async {
+        let transport = MultipathTransport()
+        let prevMode = transport.connectionMode
+        let prevEngine = transport.tailscaleEngine
+        defer {
+            transport.connectionMode = prevMode
+            transport.tailscaleEngine = prevEngine
+        }
+
+        // Verify explicit Tailscale Official App mode never falls back to LAN and parses errors clearly
+        transport.connectionMode = .tailscaleOnly
+        transport.tailscaleEngine = .officialApp
+        let emptyHost = HostProfile(
+            hostId: "test_host",
+            hostName: "TestMac",
+            lanHost: "127.0.0.1",
+            lanPort: 47831,
+            tlsEnabled: false,
+            spkiSha256: "",
+            authToken: "t",
+            hostX25519PubKey: "",
+            tailscaleHostname: nil,
+            relayUrl: nil,
+            relayChannelId: nil,
+            lastConnectedMs: 0
+        )
+        let missingIPStatus = await transport.selectBestTrack(for: emptyHost)
+        XCTAssertFalse(missingIPStatus.isConnected)
+        XCTAssertTrue(missingIPStatus.lastError?.contains("Tailscale IP") == true)
+
+        // Verify Info.plist ATS contract: NSAllowsArbitraryLoads must be true WITHOUT NSAllowsLocalNetworking
+        // (Apple iOS 10+ ignores NSAllowsArbitraryLoads if NSAllowsLocalNetworking is present, blocking 100.64.0.0/10!)
+        let ats = Bundle.main.object(forInfoDictionaryKey: "NSAppTransportSecurity") as? [String: Any]
+        XCTAssertEqual(ats?["NSAllowsArbitraryLoads"] as? Bool, true)
+        XCTAssertNil(ats?["NSAllowsLocalNetworking"], "NSAllowsLocalNetworking disables NSAllowsArbitraryLoads on iOS 10+ and breaks Tailscale 100.x HTTP!")
+
+        // Verify raw HTTP over 100.x CGNAT IP never fails with ATS error and connects when host is reachable
+        var liveHost = emptyHost
+        liveHost.tailscaleHostname = "100.113.179.118"
+        let liveStatus = await transport.selectBestTrack(for: liveHost)
+        XCTAssertFalse(liveStatus.lastError?.contains("ATS") == true, "ATS must never block Tailscale 100.x: \(liveStatus.lastError ?? "")")
+        if liveStatus.isConnected {
+            XCTAssertEqual(liveStatus.track, .tailscaleSystem)
+            XCTAssertNotNil(liveStatus.rttMs)
+        }
+    }
+}
