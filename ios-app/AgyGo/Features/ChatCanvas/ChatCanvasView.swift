@@ -40,10 +40,20 @@ public struct ChatCanvasView: View {
         return window.safeAreaInsets
     }
 
+    private var desktopSwitchSuggestion: ConversationItem? {
+        guard let desktopConv = store.activeDesktopConversation,
+              desktopConv.id != store.activeConversationId,
+              desktopConv.runState.isActive else {
+            return nil
+        }
+        return desktopConv
+    }
+
     public var body: some View {
         let insets = windowSafeAreaInsets
         let topBarOffset = max(insets.top - 8, 12)
-        let topContentClearance = topBarOffset + 56 + (store.bannerError != nil ? 42 : 0)
+        let extraTopBannerHeight: CGFloat = (store.bannerError != nil ? 44 : 0) + (desktopSwitchSuggestion != nil ? 40 : 0)
+        let topContentClearance = topBarOffset + 56 + extraTopBannerHeight
         // Concentric iPhone hardware corner geometry:
         // R_inner = R_screen (~55pt) - margin (18pt) ≈ 34pt when resting near physical corners;
         // smoothly tightens to 24pt / 12pt margin when elevated above the rectangular keyboard.
@@ -99,6 +109,11 @@ public struct ChatCanvasView: View {
                     VStack(spacing: 6) {
                         topNavigationBar
                             .padding(.top, topBarOffset)
+                        if let desktopConv = desktopSwitchSuggestion {
+                            desktopFollowPill(desktopConv)
+                                .padding(.horizontal, 14)
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                        }
                         if let err = store.bannerError {
                             errorBanner(err)
                                 .padding(.horizontal, 14)
@@ -290,6 +305,13 @@ public struct ChatCanvasView: View {
                         .foregroundStyle(AgyTheme.subtleText)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
+                    if store.activeConversation?.desktopRelayActive == true {
+                        Text("· 原位直连")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(AgyTheme.success)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                 }
             }
 
@@ -374,6 +396,38 @@ public struct ChatCanvasView: View {
             return "\(s.track.shortBadge) \(rtt)ms"
         }
         return s.track.shortBadge
+    }
+
+    private func desktopFollowPill(_ conv: ConversationItem) -> some View {
+        Button {
+            dismissKeyboard()
+            Task { await store.followDesktopActiveConversation() }
+        } label: {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(AgyTheme.success)
+                    .frame(width: 6.5, height: 6.5)
+                Text("Mac 正在执行：\(conv.title)")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("同步查看")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(AgyTheme.accent)
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(AgyTheme.accent)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7.5)
+            .background(AgyTheme.surface.opacity(0.94), in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(AgyTheme.accent.opacity(0.32), lineWidth: 0.9)
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     private func errorBanner(_ message: String) -> some View {
@@ -812,9 +866,19 @@ private struct ChatMessageStreamView<EmptyHero: View>: View {
                             ChatTurnView(
                                 turn: turn,
                                 isStreaming: isRunning && turn.id == lastTurnId,
+                                isHandingOff: store.isHandingOffConversation,
                                 onOpenFile: { path in
                                     onDismissKeyboard()
                                     store.openFilePreview(path: path)
+                                },
+                                onHandoff: { convId, prompt in
+                                    onDismissKeyboard()
+                                    Task {
+                                        await store.handoffLockedConversation(
+                                            sourceConversationId: convId,
+                                            pendingPrompt: prompt
+                                        )
+                                    }
                                 }
                             )
                             .equatable()
@@ -889,11 +953,15 @@ private struct ChatMessageStreamView<EmptyHero: View>: View {
 private struct ChatTurnView: View, Equatable {
     let turn: ChatTurn
     let isStreaming: Bool
+    let isHandingOff: Bool
     let onOpenFile: (String) -> Void
+    let onHandoff: (String, String) -> Void
     @State private var isUserTextExpanded = false
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.turn == rhs.turn && lhs.isStreaming == rhs.isStreaming
+        lhs.turn == rhs.turn
+            && lhs.isStreaming == rhs.isStreaming
+            && lhs.isHandingOff == rhs.isHandingOff
     }
 
     private var isLongUserMessage: Bool {
@@ -976,23 +1044,64 @@ private struct ChatTurnView: View, Equatable {
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         } else {
-            VStack(alignment: .leading, spacing: 10) {
-                ExecutionProcessDisclosureBar(
-                    thinkingText: turn.thinkingText,
-                    thinkingCompleted: turn.thinkingCompleted,
-                    tools: turn.toolCalls,
-                    isRunning: isStreaming,
-                    onOpenFile: onOpenFile
-                )
-                .equatable()
+            VStack(alignment: .leading, spacing: 8) {
+                if !turn.segments.isEmpty {
+                    let lastSegId = turn.segments.last?.id
+                    ForEach(turn.segments) { segment in
+                        switch segment {
+                        case let .thinking(_, _, text, completed):
+                            ThinkingDisclosureView(
+                                text: text,
+                                isCompleted: completed || !isStreaming || segment.id != lastSegId
+                            )
+                            .equatable()
 
-                if !turn.assistantMarkdown.isEmpty || isStreaming {
-                    StreamingMarkdownView(
-                        markdown: turn.assistantMarkdown,
-                        turnId: turn.id,
-                        isStreaming: isStreaming && !turn.assistantCompleted
+                        case let .toolGroup(_, _, tools):
+                            ToolTimelineView(tools: tools, onOpenFile: onOpenFile)
+                                .equatable()
+
+                        case let .steps(_, items):
+                            TaskStepsChecklistCard(items: items)
+                                .equatable()
+
+                        case let .markdown(segId, _, text, completed):
+                            if !text.isEmpty {
+                                StreamingMarkdownView(
+                                    markdown: text,
+                                    turnId: segId,
+                                    isStreaming: isStreaming && !completed && segment.id == lastSegId
+                                )
+                                .equatable()
+                            }
+
+                        case let .notice(_, notice):
+                            SyncNoticeCard(
+                                notice: notice,
+                                isHandingOff: isHandingOff,
+                                onHandoff: onHandoff
+                            )
+                            .equatable()
+                        }
+                    }
+                } else {
+                    // Graceful fallback for any pre-v2 locally cached turn without segments
+                    ExecutionProcessDisclosureBar(
+                        thinkingText: turn.thinkingText,
+                        thinkingCompleted: turn.thinkingCompleted,
+                        tools: turn.toolCalls,
+                        isRunning: isStreaming,
+                        onOpenFile: onOpenFile
                     )
                     .equatable()
+
+                    if !turn.assistantMarkdown.isEmpty || isStreaming {
+                        StreamingMarkdownView(
+                            markdown: turn.assistantMarkdown,
+                            turnId: turn.id,
+                            isStreaming: isStreaming && !turn.assistantCompleted
+                        )
+                        .equatable()
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

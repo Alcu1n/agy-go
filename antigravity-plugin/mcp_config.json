@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "relay": {
+      "command": "/opt/homebrew/bin/node",
+      "args": ["${PLUGIN_ROOT}/bin/mcp-server.mjs"]
+    }
+  }
+}

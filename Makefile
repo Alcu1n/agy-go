@@ -1,4 +1,4 @@
-.PHONY: bridge bridge-demo relay test-backend macos-build desktop-install tailscale-xcframework ios-gen ios-build ios-test
+.PHONY: bridge bridge-demo relay test-backend macos-build plugin-install desktop-install tailscale-xcframework ios-gen ios-build ios-test
 
 tailscale-xcframework:
 	bash scripts/build-libtailscale-xcframework.sh
@@ -19,7 +19,10 @@ test-backend:
 macos-build:
 	cd macos-menubar && swift build -c release
 
-desktop-install:
+plugin-install:
+	bash scripts/install-antigravity-plugin.sh
+
+desktop-install: plugin-install
 	bash scripts/install-macos-bridge.sh
 
 ios-gen:

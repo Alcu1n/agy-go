@@ -1,7 +1,7 @@
 import SwiftUI
+import UIKit
 
-/// Ultra-clean single-row collapsed disclosure for an entire assistant turn's intermediate work
-/// (thinking + tool calls + file operations). Stays collapsed by default so the final answer dominates the screen.
+/// Ultra-clean single-row collapsed disclosure for legacy turns that do not carry chronological `segments`.
 public struct ExecutionProcessDisclosureBar: View, Equatable {
     public let thinkingText: String
     public let thinkingCompleted: Bool
@@ -115,133 +115,168 @@ public struct ExecutionProcessDisclosureBar: View, Equatable {
     }
 }
 
-public struct ThinkingDisclosureView: View {
+/// Chronological inline thinking disclosure aligned with Desktop Antigravity's restrained collapsible thought block.
+public struct ThinkingDisclosureView: View, Equatable {
     public let text: String
     public let isCompleted: Bool
     @State private var isExpanded = false
 
+    nonisolated public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.isCompleted == rhs.isCompleted
+            && lhs.text.utf8.count == rhs.text.utf8.count
+            && lhs.text == rhs.text
+    }
+
     public var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button {
-                withAnimation(.snappy(duration: 0.24)) {
-                    isExpanded.toggle()
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            VStack(alignment: .leading, spacing: 7) {
+                Button {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                        isExpanded.toggle()
+                    }
+                    AgyHaptics.lightTap()
+                } label: {
+                    HStack(spacing: 7) {
+                        if isCompleted {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(AgyTheme.subtleText)
+                        } else {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(AgyTheme.accent)
+                        }
+
+                        Text(isCompleted ? "思考过程" : "正在思考...")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(isCompleted ? AgyTheme.subtleText : Color.primary.opacity(0.88))
+
+                        if !isExpanded {
+                            Text(summarySnippet(trimmed))
+                                .font(.system(size: 12))
+                                .foregroundStyle(AgyTheme.subtleText.opacity(0.74))
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(AgyTheme.subtleText.opacity(0.65))
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
                 }
-                AgyHaptics.lightTap()
-            } label: {
-                HStack(spacing: 8) {
-                    if isCompleted {
-                        Image(systemName: "sparkles")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(AgyTheme.accent)
-                    } else {
-                        ProgressView()
-                            .controlSize(.mini)
-                    }
+                .buttonStyle(.plain)
 
-                    Text(isCompleted ? "已完成深度推理" : "正在推理中...")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.primary)
-
-                    if !isExpanded {
-                        Text(summarySnippet)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.caption2.weight(.semibold))
+                if isExpanded {
+                    Text(trimmed)
+                        .font(.system(size: 13))
+                        .lineSpacing(4)
                         .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(AgyTheme.codeBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(AgyTheme.hairline, lineWidth: 0.9)
+                        )
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(AgyTheme.hairline, lineWidth: 1)
-                )
-            }
-            .buttonStyle(.plain)
-
-            if isExpanded {
-                Text(text)
-                    .font(.system(size: 13.5))
-                    .lineSpacing(4)
-                    .foregroundStyle(.secondary)
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(AgyTheme.codeBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(AgyTheme.hairline, lineWidth: 1)
-                    )
-                    .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
     }
 
-    private var summarySnippet: String {
-        text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+    private func summarySnippet(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
     }
 }
 
-public struct ToolTimelineView: View {
+/// Desktop-aligned chronological tool batch view:
+/// - Automatically collapses quiet batches of succeeded read/search calls while keeping edits, commands,
+///   and running/failed tools immediately legible.
+/// - Displays real duration, exit codes, clickable file previews, and expandable real tool output.
+public struct ToolTimelineView: View, Equatable {
     public let tools: [ToolCallRecord]
     public var onOpenFile: ((String) -> Void)? = nil
     @State private var expandedCallIds: Set<String> = []
     @State private var expandAllReadOnly = false
+    @State private var copiedCallId: String?
+
+    nonisolated public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.tools == rhs.tools
+    }
 
     public var body: some View {
-        let readTools = tools.filter { $0.category == "read" || $0.category == "search" }
-        let actionTools = tools.filter { $0.category != "read" && $0.category != "search" }
+        let allReadSucceeded = tools.filter { ($0.category == "read" || $0.category == "search") && $0.status == "succeeded" }
+        let shouldCollapseReadBatch = allReadSucceeded.count >= 2 && !expandAllReadOnly && allReadSucceeded.count == tools.count
 
         VStack(alignment: .leading, spacing: 6) {
-            if readTools.count >= 2 && !expandAllReadOnly {
+            if shouldCollapseReadBatch {
                 Button {
-                    withAnimation(.snappy(duration: 0.22)) { expandAllReadOnly = true }
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                        expandAllReadOnly = true
+                    }
                     AgyHaptics.lightTap()
                 } label: {
                     HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass.circle.fill")
+                        Image(systemName: "magnifyingglass")
                             .foregroundStyle(AgyTheme.accent)
-                            .font(.subheadline)
-                        Text("已执行 \(readTools.count) 次工作区只读检索")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.primary)
-                        let totalMs = readTools.reduce(0) { $0 + $1.durationMs }
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("已查阅 \(allReadSucceeded.count) 项工作区内容")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.primary.opacity(0.9))
+                        let totalMs = allReadSucceeded.reduce(Int64(0)) { $0 + $1.durationMs }
                         if totalMs > 0 {
-                            Text("\(totalMs)ms")
+                            Text(formatDuration(totalMs))
                                 .font(AgyTheme.monoSmall)
                                 .monospacedDigit()
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(AgyTheme.subtleText)
                         }
-                        Spacer()
+                        Spacer(minLength: 4)
                         Text("展开")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(AgyTheme.subtleText)
                         Image(systemName: "chevron.down")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(AgyTheme.subtleText)
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 11)
                     .padding(.vertical, 8)
-                    .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .background(AgyTheme.surface.opacity(0.8), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .strokeBorder(AgyTheme.hairline, lineWidth: 1)
+                            .strokeBorder(AgyTheme.hairline, lineWidth: 0.85)
                     )
                 }
                 .buttonStyle(.plain)
             } else {
-                ForEach(readTools) { tool in
-                    toolRow(tool)
+                let hasFailed = tools.contains { $0.status == "failed" }
+                let hasRunning = tools.contains { $0.status == "running" }
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(tools.enumerated()), id: \.element.id) { index, tool in
+                        if index > 0 {
+                            Divider()
+                                .overlay(AgyTheme.hairline.opacity(0.75))
+                                .padding(.leading, 32)
+                        }
+                        toolRow(tool)
+                    }
                 }
-            }
-
-            ForEach(actionTools) { tool in
-                toolRow(tool)
+                .background(AgyTheme.surface.opacity(0.78), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(
+                            hasFailed ? AgyTheme.danger.opacity(0.35) :
+                            hasRunning ? AgyTheme.accent.opacity(0.32) :
+                            AgyTheme.hairline.opacity(0.88),
+                            lineWidth: 0.85
+                        )
+                )
             }
         }
     }
@@ -250,36 +285,65 @@ public struct ToolTimelineView: View {
     private func toolRow(_ tool: ToolCallRecord) -> some View {
         let expanded = expandedCallIds.contains(tool.callId)
         let previewablePath = extractFilePath(from: tool)
+        let hasDetails = (!tool.argumentsJson.isEmpty && tool.argumentsJson != "{}") || !tool.outputPreview.isEmpty
+
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 Button {
-                    withAnimation(.snappy(duration: 0.2)) {
+                    guard hasDetails else { return }
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
                         if expanded { expandedCallIds.remove(tool.callId) }
                         else { expandedCallIds.insert(tool.callId) }
                     }
                     AgyHaptics.lightTap()
                 } label: {
                     HStack(spacing: 8) {
-                        statusIcon(for: tool.status)
-                        Text(tool.toolName)
-                            .font(AgyTheme.monoSmall)
-                            .foregroundStyle(.secondary)
-                        Text(tool.summary)
-                            .font(.caption.weight(.medium))
+                        statusIcon(for: tool)
+
+                        Image(systemName: categoryIcon(for: tool.category))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(categoryTint(for: tool.category))
+                            .frame(width: 14)
+
+                        Text(tool.summary.isEmpty ? tool.toolName : tool.summary)
+                            .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
+
+                        if tool.summary != tool.toolName && !tool.toolName.isEmpty {
+                            Text(shortToolBadge(tool.toolName))
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(AgyTheme.subtleText)
+                                .lineLimit(1)
+                        }
+
                         Spacer(minLength: 4)
+
+                        if let exitCode = tool.exitCode, exitCode != 0 {
+                            Text("exit \(exitCode)")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(AgyTheme.danger)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(AgyTheme.danger.opacity(0.14), in: Capsule())
+                        }
+
                         if tool.durationMs > 0 {
-                            Text("\(tool.durationMs)ms")
+                            Text(formatDuration(tool.durationMs))
                                 .font(AgyTheme.monoSmall)
                                 .monospacedDigit()
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(AgyTheme.subtleText)
                         }
-                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+
+                        if hasDetails {
+                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(AgyTheme.subtleText.opacity(0.8))
+                        }
                     }
-                    .padding(.vertical, 8)
+                    .padding(.vertical, 8.5)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
 
@@ -288,7 +352,7 @@ public struct ToolTimelineView: View {
                         onOpenFile(filePath)
                     } label: {
                         Image(systemName: "doc.text.viewfinder")
-                            .font(.system(size: 12.5, weight: .semibold))
+                            .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(AgyTheme.accent)
                             .frame(width: 26, height: 26)
                             .background(AgyTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
@@ -299,26 +363,54 @@ public struct ToolTimelineView: View {
             }
             .padding(.horizontal, 11)
 
-            if expanded {
+            if expanded && hasDetails {
                 Divider().overlay(AgyTheme.hairline)
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     if !tool.argumentsJson.isEmpty && tool.argumentsJson != "{}" {
-                        Text("参数")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Text(tool.argumentsJson)
-                            .font(AgyTheme.monoSmall)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("调用参数")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(AgyTheme.subtleText)
+                            Text(tool.argumentsJson)
+                                .font(AgyTheme.monoSmall)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
                     }
                     if !tool.outputPreview.isEmpty {
-                        Text("输出摘要")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Text(tool.outputPreview)
-                            .font(AgyTheme.monoSmall)
-                            .foregroundStyle(.primary)
-                            .textSelection(.enabled)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("执行输出")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(AgyTheme.subtleText)
+                                Spacer()
+                                Button {
+                                    UIPasteboard.general.string = tool.outputPreview
+                                    copiedCallId = tool.callId
+                                    AgyHaptics.lightTap()
+                                    Task {
+                                        try? await Task.sleep(for: .seconds(1.5))
+                                        if copiedCallId == tool.callId { copiedCallId = nil }
+                                    }
+                                } label: {
+                                    Label(
+                                        copiedCallId == tool.callId ? "已复制" : "复制",
+                                        systemImage: copiedCallId == tool.callId ? "checkmark" : "doc.on.doc"
+                                    )
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(copiedCallId == tool.callId ? AgyTheme.success : AgyTheme.subtleText)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                Text(tool.outputPreview)
+                                    .font(AgyTheme.monoSmall)
+                                    .lineSpacing(3)
+                                    .foregroundStyle(.primary)
+                                    .textSelection(.enabled)
+                            }
+                            .frame(maxHeight: 220)
+                        }
                     }
                 }
                 .padding(11)
@@ -326,26 +418,58 @@ public struct ToolTimelineView: View {
                 .background(AgyTheme.codeBackground)
             }
         }
-        .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(AgyTheme.hairline, lineWidth: 1)
-        )
     }
 
     @ViewBuilder
-    private func statusIcon(for status: String) -> some View {
-        switch status {
+    private func statusIcon(for tool: ToolCallRecord) -> some View {
+        switch tool.status {
         case "running":
-            ProgressView().controlSize(.mini)
+            ProgressView().controlSize(.mini).tint(AgyTheme.accent)
         case "succeeded":
-            Image(systemName: "checkmark.circle.fill").foregroundStyle(AgyTheme.success).font(.caption)
-        case "rejected", "failed":
-            Image(systemName: "xmark.circle.fill").foregroundStyle(AgyTheme.danger).font(.caption)
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(AgyTheme.success).font(.system(size: 12))
+        case "failed":
+            Image(systemName: "xmark.circle.fill").foregroundStyle(AgyTheme.danger).font(.system(size: 12))
+        case "rejected":
+            Image(systemName: "nosign").foregroundStyle(AgyTheme.warning).font(.system(size: 11.5))
         default:
-            Image(systemName: "wrench.and.screwdriver").foregroundStyle(.secondary).font(.caption)
+            Image(systemName: "circle.fill").foregroundStyle(AgyTheme.subtleText).font(.system(size: 7))
         }
+    }
+
+    private func categoryIcon(for category: String) -> String {
+        switch category {
+        case "read": return "doc.text"
+        case "edit": return "pencil.line"
+        case "command": return "terminal"
+        case "search": return "magnifyingglass"
+        case "mcp": return "puzzlepiece.extension"
+        default: return "cpu"
+        }
+    }
+
+    private func categoryTint(for category: String) -> Color {
+        switch category {
+        case "edit": return AgyTheme.accent
+        case "command": return AgyTheme.warning
+        case "mcp": return Color.purple
+        default: return AgyTheme.subtleText
+        }
+    }
+
+    private func shortToolBadge(_ name: String) -> String {
+        switch name {
+        case "run_command": return "shell"
+        case "read_file": return "read"
+        case "edit_file": return "edit"
+        case "write_file": return "write"
+        case "call_mcp_tool": return "mcp"
+        default: return name
+        }
+    }
+
+    private func formatDuration(_ ms: Int64) -> String {
+        if ms < 1000 { return "\(ms)ms" }
+        return String(format: "%.1fs", Double(ms) / 1000.0)
     }
 
     private func extractFilePath(from tool: ToolCallRecord) -> String? {
@@ -362,5 +486,216 @@ public struct ToolTimelineView: View {
             }
         }
         return nil
+    }
+}
+
+/// Native mobile replica of Desktop Antigravity's live `update_steps` Task Checklist card.
+public struct TaskStepsChecklistCard: View, Equatable {
+    public let items: [StepChecklistItem]
+    @State private var isCollapsed = false
+
+    nonisolated public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.items == rhs.items
+    }
+
+    private var completedCount: Int {
+        items.filter { $0.status == "done" }.count
+    }
+
+    private var progressRatio: Double {
+        guard !items.isEmpty else { return 0 }
+        return Double(completedCount) / Double(items.count)
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Button {
+                withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                    isCollapsed.toggle()
+                }
+                AgyHaptics.lightTap()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "checklist")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(AgyTheme.accent)
+                    Text("执行步骤")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text("\(completedCount)/\(items.count)")
+                        .font(AgyTheme.monoSmall)
+                        .monospacedDigit()
+                        .foregroundStyle(completedCount == items.count ? AgyTheme.success : AgyTheme.accent)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(
+                            (completedCount == items.count ? AgyTheme.success : AgyTheme.accent).opacity(0.14),
+                            in: Capsule()
+                        )
+                    Spacer()
+                    Image(systemName: isCollapsed ? "chevron.down" : "chevron.up")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(AgyTheme.subtleText)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(AgyTheme.hairline)
+                    Capsule()
+                        .fill(completedCount == items.count ? AgyTheme.success : AgyTheme.accent)
+                        .frame(width: max(4, geo.size.width * progressRatio))
+                        .animation(.spring(response: 0.3, dampingFraction: 0.85), value: progressRatio)
+                }
+            }
+            .frame(height: 3)
+
+            if !isCollapsed {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                        HStack(alignment: .top, spacing: 8) {
+                            stepIcon(item.status)
+                                .padding(.top, 2)
+                            Text(item.title)
+                                .font(.system(size: 13, weight: item.status == "in_progress" ? .semibold : .regular))
+                                .foregroundStyle(stepTextColor(item.status))
+                                .strikethrough(item.status == "skipped", color: AgyTheme.subtleText)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(AgyTheme.hairline, lineWidth: 0.9)
+        )
+    }
+
+    @ViewBuilder
+    private func stepIcon(_ status: String) -> some View {
+        switch status {
+        case "done":
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 12.5))
+                .foregroundStyle(AgyTheme.success)
+        case "in_progress":
+            ProgressView()
+                .controlSize(.mini)
+                .tint(AgyTheme.accent)
+                .frame(width: 13, height: 13)
+        case "failed":
+            Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 12.5))
+                .foregroundStyle(AgyTheme.danger)
+        case "skipped":
+            Image(systemName: "minus.circle")
+                .font(.system(size: 12.5))
+                .foregroundStyle(AgyTheme.subtleText)
+        default:
+            Image(systemName: "circle")
+                .font(.system(size: 12.5))
+                .foregroundStyle(AgyTheme.subtleText.opacity(0.65))
+        }
+    }
+
+    private func stepTextColor(_ status: String) -> Color {
+        switch status {
+        case "in_progress": return .primary
+        case "done": return .primary.opacity(0.76)
+        case "failed": return AgyTheme.danger
+        default: return AgyTheme.subtleText
+        }
+    }
+}
+
+/// Structured sync/error notice card (replaces raw inline markdown warnings with native interactive controls).
+public struct SyncNoticeCard: View, Equatable {
+    public let notice: SyncNoticeItem
+    public let isHandingOff: Bool
+    public var onHandoff: ((String, String) -> Void)? = nil
+
+    nonisolated public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.notice == rhs.notice && lhs.isHandingOff == rhs.isHandingOff
+    }
+
+    private var accentColor: Color {
+        switch notice.kind {
+        case "error": return AgyTheme.danger
+        case "desktop_locked_needs_handoff": return AgyTheme.accent
+        default: return AgyTheme.warning
+        }
+    }
+
+    private var iconName: String {
+        switch notice.kind {
+        case "error": return "exclamationmark.triangle.fill"
+        case "desktop_locked_needs_handoff": return "arrow.triangle.2.circlepath.circle.fill"
+        default: return "info.circle.fill"
+        }
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: iconName)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(accentColor)
+                    .padding(.top, 1)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    if !notice.title.isEmpty {
+                        Text(notice.title)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                    }
+                    Text(notice.message)
+                        .font(.system(size: 12.5))
+                        .lineSpacing(3)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if notice.kind == "desktop_locked_needs_handoff",
+               let prompt = notice.pendingPrompt, !prompt.isEmpty,
+               let convId = notice.conversationId, !convId.isEmpty,
+               let onHandoff {
+                Button {
+                    onHandoff(convId, prompt)
+                } label: {
+                    HStack(spacing: 6) {
+                        if isHandingOff {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(.white)
+                        } else {
+                            Image(systemName: "bolt.horizontal.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        Text(isHandingOff ? "正在建立同步接力会话..." : "一键无缝接力继续")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9.5)
+                    .background(AgyTheme.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(isHandingOff)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(accentColor.opacity(0.32), lineWidth: 0.9)
+        )
     }
 }

@@ -8,6 +8,8 @@ public enum MarkdownBlockKind: Equatable, Sendable {
     case table(headers: [String], rows: [[String]])
     case bulletList(items: [String])
     case quote(text: String)
+    case callout(kind: String, text: String)
+    case divider
 }
 
 public struct ParsedMarkdownBlock: Identifiable, Equatable, Sendable {
@@ -101,8 +103,10 @@ public final class MarkdownRenderCache: @unchecked Sendable {
         let parsed = blocks(for: markdown, turnPrefix: turnPrefix, isStreaming: false)
         for block in parsed {
             switch block.kind {
-            case let .heading(_, text), let .paragraph(text), let .quote(text):
+            case let .heading(_, text), let .paragraph(text), let .quote(text), let .callout(_, text):
                 _ = inlineAttributed(text)
+            case .divider:
+                break
             case let .bulletList(items):
                 for item in items { _ = inlineAttributed(item) }
             case let .codeBlock(language, code):
@@ -369,7 +373,18 @@ public enum MarkdownBlockParser {
                 continue
             }
 
-            // Blockquote
+            // Horizontal rule (`---`, `***`, `___`)
+            if isHorizontalRule(trimmed) {
+                blocks.append(ParsedMarkdownBlock(
+                    id: "\(turnPrefix)_hr_\(blockIdx)",
+                    kind: .divider
+                ))
+                blockIdx += 1
+                i += 1
+                continue
+            }
+
+            // Blockquote or GitHub Callout (`> [!NOTE] ...`)
             if trimmed.hasPrefix(">") {
                 var qLines: [Substring] = []
                 while i < lines.count {
@@ -378,10 +393,23 @@ public enum MarkdownBlockParser {
                     qLines.append(trimWhitespace(t.dropFirst()))
                     i += 1
                 }
-                blocks.append(ParsedMarkdownBlock(
-                    id: "\(turnPrefix)_quote_\(blockIdx)",
-                    kind: .quote(text: qLines.joined(separator: "\n"))
-                ))
+                if let first = qLines.first, let calloutKind = parseCalloutTag(first) {
+                    let restFirst = stripCalloutTag(first)
+                    var bodyLines: [String] = []
+                    if !restFirst.isEmpty { bodyLines.append(restFirst) }
+                    for extra in qLines.dropFirst() {
+                        bodyLines.append(String(extra))
+                    }
+                    blocks.append(ParsedMarkdownBlock(
+                        id: "\(turnPrefix)_callout_\(blockIdx)",
+                        kind: .callout(kind: calloutKind, text: bodyLines.joined(separator: "\n"))
+                    ))
+                } else {
+                    blocks.append(ParsedMarkdownBlock(
+                        id: "\(turnPrefix)_quote_\(blockIdx)",
+                        kind: .quote(text: qLines.joined(separator: "\n"))
+                    ))
+                }
                 blockIdx += 1
                 continue
             }
@@ -391,7 +419,7 @@ public enum MarkdownBlockParser {
             i += 1
             while i < lines.count {
                 let nextTrim = trimWhitespace(lines[i])
-                if nextTrim.isEmpty || nextTrim.hasPrefix("```") || nextTrim.hasPrefix("#") || nextTrim.hasPrefix(">") || isListItem(nextTrim) {
+                if nextTrim.isEmpty || nextTrim.hasPrefix("```") || nextTrim.hasPrefix("#") || nextTrim.hasPrefix(">") || isListItem(nextTrim) || isHorizontalRule(nextTrim) {
                     break
                 }
                 if nextTrim.contains("|"), i + 1 < lines.count, isTableSeparator(lines[i + 1]) {
@@ -426,6 +454,27 @@ public enum MarkdownBlockParser {
             }
         }
         return s[start..<end]
+    }
+
+    private static func isHorizontalRule(_ trimmed: Substring) -> Bool {
+        guard trimmed.count >= 3 else { return false }
+        let stripped = trimmed.filter { $0 != " " }
+        guard stripped.count >= 3, let first = stripped.first else { return false }
+        return (first == "-" || first == "*" || first == "_") && stripped.allSatisfy { $0 == first }
+    }
+
+    private static func parseCalloutTag(_ line: Substring) -> String? {
+        for tag in ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"] {
+            if line.hasPrefix("[!\(tag)]") {
+                return tag
+            }
+        }
+        return nil
+    }
+
+    private static func stripCalloutTag(_ line: Substring) -> String {
+        guard let closeIdx = line.firstIndex(of: "]") else { return String(line) }
+        return String(trimWhitespace(line[line.index(after: closeIdx)...]))
     }
 
     private static func isTableSeparator(_ line: Substring) -> Bool {
@@ -562,6 +611,39 @@ private struct MarkdownBlockView: View, Equatable {
                         .strokeBorder(AgyTheme.hairline, lineWidth: 1)
                 )
 
+        case let .callout(kind, text):
+            let style = calloutStyle(for: kind)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Image(systemName: style.icon)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(style.color)
+                    Text(style.label)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(style.color)
+                }
+                if !text.isEmpty {
+                    Text(MarkdownRenderCache.shared.inlineAttributed(text))
+                        .font(.system(size: 14))
+                        .lineSpacing(3.5)
+                        .foregroundStyle(.primary.opacity(0.92))
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(style.color.opacity(0.09), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(style.color.opacity(0.28), lineWidth: 0.9)
+            )
+
+        case .divider:
+            Divider()
+                .overlay(AgyTheme.hairline)
+                .padding(.vertical, 4)
+
         case let .codeBlock(language, code):
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
@@ -641,6 +723,16 @@ private struct MarkdownBlockView: View, Equatable {
                         .strokeBorder(AgyTheme.hairline, lineWidth: 1)
                 )
             }
+        }
+    }
+
+    private func calloutStyle(for kind: String) -> (icon: String, label: String, color: Color) {
+        switch kind {
+        case "TIP": return ("lightbulb.fill", "提示", AgyTheme.success)
+        case "IMPORTANT": return ("exclamationmark.bubble.fill", "重要", AgyTheme.accent)
+        case "WARNING": return ("exclamationmark.triangle.fill", "注意", AgyTheme.warning)
+        case "CAUTION": return ("hand.raised.fill", "警告", AgyTheme.danger)
+        default: return ("info.circle.fill", "说明", AgyTheme.accent)
         }
     }
 

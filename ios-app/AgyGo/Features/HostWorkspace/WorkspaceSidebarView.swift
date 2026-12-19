@@ -335,6 +335,15 @@ public struct WorkspaceSidebarView: View {
                             .font(.system(size: 13.5, weight: isSelected ? .semibold : .regular))
                             .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.84))
                             .lineLimit(1)
+                        if conv.desktopRelayActive == true {
+                            Image(systemName: "bolt.horizontal.fill")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(AgyTheme.success)
+                        } else if conv.desktopLocked == true {
+                            Image(systemName: "desktopcomputer")
+                                .font(.system(size: 8.5))
+                                .foregroundStyle(AgyTheme.subtleText.opacity(0.75))
+                        }
                     }
 
                     if !conv.summary.isEmpty && isSelected {

@@ -36,6 +36,19 @@ public enum AgyTheme {
             : UIColor(red: 0.933, green: 0.945, blue: 0.965, alpha: 1) // #EEF1F6
     })
 
+    // Optical depth pair for superellipse segmented controls (thumb always rises above track)
+    public static let segmentTrack = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.055, green: 0.067, blue: 0.092, alpha: 1) // #0E1117
+            : UIColor(red: 0.933, green: 0.945, blue: 0.965, alpha: 1) // #EEF1F6
+    })
+
+    public static let segmentThumb = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.145, green: 0.176, blue: 0.235, alpha: 1) // #252D3C
+            : UIColor(red: 1.000, green: 1.000, blue: 1.000, alpha: 1) // #FFFFFF
+    })
+
     // Refined Satin Graphite User Message Bubble (eliminates garish bright-blue IM slabs)
     public static let userBubbleFill = Color(uiColor: UIColor { traits in
         traits.userInterfaceStyle == .dark
@@ -211,6 +224,81 @@ public extension View {
                         .strokeBorder(tint?.opacity(0.35) ?? AgyTheme.hairline, lineWidth: 1)
                 )
         }
+    }
+
+    /// Continuous superellipse (squircle) surface with optical 1px hairline stroke.
+    func agySquircle(
+        radius: CGFloat = 22,
+        fill: Color = AgyTheme.surface,
+        stroke: Color = AgyTheme.hairline,
+        lineWidth: CGFloat = 1
+    ) -> some View {
+        self
+            .background(fill, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .strokeBorder(stroke, lineWidth: lineWidth)
+            )
+    }
+}
+
+/// Custom continuous-superellipse segmented selector with concentric inner thumb.
+public struct AgySquircleSegmentedControl<Option: Identifiable & Hashable>: View {
+    public let options: [Option]
+    @Binding public var selection: Option
+    public let title: (Option) -> String
+    @Namespace private var thumbNS
+
+    public init(
+        options: [Option],
+        selection: Binding<Option>,
+        title: @escaping (Option) -> String
+    ) {
+        self.options = options
+        self._selection = selection
+        self.title = title
+    }
+
+    public var body: some View {
+        HStack(spacing: 3) {
+            ForEach(options) { option in
+                let isSelected = option == selection
+                Button {
+                    guard option != selection else { return }
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                        selection = option
+                    }
+                } label: {
+                    Text(title(option))
+                        .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? .primary : AgyTheme.subtleText)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background {
+                            if isSelected {
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .fill(AgyTheme.segmentThumb)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                            .strokeBorder(AgyTheme.hairline, lineWidth: 0.8)
+                                    )
+                                    .shadow(color: .black.opacity(0.10), radius: 3, x: 0, y: 1)
+                                    .matchedGeometryEffect(id: "agy_seg_thumb", in: thumbNS)
+                            }
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(AgyTheme.segmentTrack, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(AgyTheme.hairline.opacity(0.75), lineWidth: 0.8)
+        )
     }
 }
 

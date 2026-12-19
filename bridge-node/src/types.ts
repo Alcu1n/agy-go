@@ -39,6 +39,9 @@ export interface Conversation {
   createdAtMs: number;
   updatedAtMs: number;
   source: "acp" | "desktop_mirror" | "conversation_service";
+  desktopLocked?: boolean;
+  desktopRelayActive?: boolean;
+  focusText?: string;
 }
 
 export interface ContextReference {
@@ -63,6 +66,13 @@ export interface ToolCallPayload {
   outputPreview: string;
   status: "running" | "succeeded" | "failed" | "rejected";
   durationMs: number;
+  exitCode?: number;
+  stepIndex?: number;
+}
+
+export interface StepChecklistItem {
+  title: string;
+  status: "pending" | "in_progress" | "done" | "skipped" | "failed";
 }
 
 export interface ApprovalRequestPayload {
@@ -140,6 +150,8 @@ export type AgentEventPayload =
   | { type: "thinkingDelta"; delta: string; completed: boolean }
   | { type: "textDelta"; delta: string; completed: boolean }
   | { type: "toolCall"; toolCall: ToolCallPayload }
+  | { type: "stepsUpdated"; steps: StepChecklistItem[] }
+  | { type: "syncNotice"; kind: "desktop_locked_needs_handoff" | "info" | "error"; title: string; message: string; pendingPrompt?: string; conversationId?: string }
   | { type: "approvalRequest"; approval: ApprovalRequestPayload }
   | { type: "approvalResolved"; approvalId: string; decision: ApprovalDecision; reason: string }
   | { type: "questionPrompt"; question: QuestionPromptPayload }
@@ -155,6 +167,15 @@ export interface AgentEventEnvelope {
   conversationId: string;
   turnId: string;
   payload: AgentEventPayload;
+}
+
+export interface TranscriptCursorRow {
+  conversationId: string;
+  schemaVersion: number;
+  lastStepIndex: number;
+  fileOffset: number;
+  fileSize: number;
+  updatedAtMs: number;
 }
 
 export interface PairedDevice {

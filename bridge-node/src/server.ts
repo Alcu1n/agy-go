@@ -53,6 +53,7 @@ export class AgyBridgeServer {
     this.discovery = new HostDiscoveryAndPower();
     this.adapter = new AntigravityAdapter(this.store, this.workspace, {
       demoMode: opts.demoMode,
+      dataDir: opts.dataDir,
       onPushEvent: (conversationId, title, body, riskLevel, approvalId) => {
         this.dispatchEncryptedPush(conversationId, title, body, riskLevel, approvalId).catch(() => {});
       }
@@ -276,7 +277,9 @@ export class AgyBridgeServer {
       pairingExpiresAtMs: qr.expiresAtMs || 0,
       pairingDeepLink: qr.deepLink || "",
       pairingQrJson: JSON.stringify(qr),
-      spkiSha256: this.security.identity.spkiSha256
+      spkiSha256: this.security.identity.spkiSha256,
+      desktopLockedConversations: this.adapter.listDesktopLockedConversations(),
+      desktopRelays: this.adapter.listActiveDesktopRelays()
     };
   }
 
@@ -447,6 +450,50 @@ export class AgyBridgeServer {
         sendJson(res, 200, { keepAwake: active });
         return;
       }
+      if (pathname === "/v1/admin/desktop-relay/check" && req.method === "GET") {
+        const conversationId = url.searchParams.get("conversationId") || "";
+        const relayConnected = conversationId ? this.adapter.hasActiveDesktopRelay(conversationId) : false;
+        const desktopLocked = conversationId ? this.adapter.isLockedByDesktopLS(conversationId) : false;
+        sendJson(res, 200, {
+          ok: true,
+          conversationId,
+          desktopLocked,
+          relayConnected
+        });
+        return;
+      }
+      if (pathname === "/v1/admin/desktop-relay/pull" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const relayId = String(body.relayId || "");
+        const conversationId = String(body.conversationId || "");
+        const canSendMessage = Boolean(body.canSendMessage);
+        if (!relayId) {
+          sendJson(res, 400, { ok: false, error: "relayId required" });
+          return;
+        }
+        const command = await this.adapter.pullDesktopRelayCommand({
+          relayId,
+          conversationId,
+          canSendMessage
+        });
+        sendJson(res, 200, {
+          ok: true,
+          command,
+          status: this.getAdminStatus(false)
+        });
+        return;
+      }
+      if (pathname === "/v1/admin/desktop-relay/ack" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const accepted = this.adapter.ackDesktopRelayCommand({
+          commandId: String(body.commandId || ""),
+          ok: Boolean(body.ok),
+          error: body.error ? String(body.error) : undefined,
+          createdConversationId: body.createdConversationId ? String(body.createdConversationId) : undefined
+        });
+        sendJson(res, 200, { ok: accepted });
+        return;
+      }
       sendJson(res, 404, { error: `Unknown admin endpoint: ${pathname}` });
       return;
     }
@@ -502,7 +549,13 @@ export class AgyBridgeServer {
       return;
     }
 
-    // SSE: Conversation Event Stream with afterSequence replay
+    // SSE: Global Workspace Stream (real-time projects, conversations, run states & active desktop focus)
+    if (pathname === "/v1/workspace/stream" && req.method === "GET") {
+      this.handleWorkspaceSse(req, res);
+      return;
+    }
+
+    // SSE: Conversation Event Stream with unbounded afterSequence replay
     if (pathname === "/v1/events/stream" && req.method === "GET") {
       const conversationId = url.searchParams.get("conversationId") || "";
       const afterSequence = parseInt(url.searchParams.get("afterSequence") || "0", 10) || 0;
@@ -602,12 +655,26 @@ export class AgyBridgeServer {
 
       case "ListConversations":
         return {
-          conversations: this.store.listConversations(
-            body.projectId ? String(body.projectId) : undefined,
-            Boolean(body.includeArchived)
-          ),
+          conversations: this.store
+            .listConversations(
+              body.projectId ? String(body.projectId) : undefined,
+              Boolean(body.includeArchived)
+            )
+            .map((c) => this.adapter.decorateConversation(c)),
+          activeDesktopConversationId: this.adapter.getActiveDesktopConversationId(),
+          desktopRelayCount: this.adapter.listActiveDesktopRelays().length,
           nextPageToken: ""
         };
+
+      case "HandoffConversation": {
+        const res = await this.adapter.handoffLockedConversation({
+          sourceConversationId: String(body.sourceConversationId || body.conversationId || ""),
+          pendingPrompt: String(body.pendingPrompt || body.text || ""),
+          model: body.model ? String(body.model) : undefined,
+          effort: body.effort ? String(body.effort) : undefined
+        });
+        return { conversation: this.adapter.decorateConversation(res.conversation) };
+      }
 
       case "CreateConversation": {
         const projects = this.store.listProjects();
@@ -654,7 +721,7 @@ export class AgyBridgeServer {
         const conversationId = String(body.conversationId || "");
         const afterSequence = Number(body.afterSequence || 0);
         this.adapter.syncTranscriptForConversation(conversationId);
-        return { events: this.store.getEventsAfter(conversationId, afterSequence) };
+        return { events: this.store.getEventsAfter(conversationId, afterSequence, 0) };
       }
 
       case "SendPrompt":
@@ -798,6 +865,51 @@ export class AgyBridgeServer {
     }
   }
 
+  private buildWorkspaceSnapshotPayload(): Record<string, unknown> {
+    return {
+      timestampMs: Date.now(),
+      projects: this.store.listProjects(),
+      conversations: this.store
+        .listConversations(undefined, true)
+        .map((c) => this.adapter.decorateConversation(c)),
+      activeDesktopConversationId: this.adapter.getActiveDesktopConversationId(),
+      desktopRelayCount: this.adapter.listActiveDesktopRelays().length
+    };
+  }
+
+  private handleWorkspaceSse(req: http.IncomingMessage, res: http.ServerResponse): void {
+    req.socket?.setNoDelay(true);
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive"
+    });
+
+    const emitSnapshot = () => {
+      if (res.writableEnded || res.destroyed) return;
+      const payload = this.buildWorkspaceSnapshotPayload();
+      res.write(`event: workspace_snapshot\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    res.write(`: workspace-connected\n\n`);
+    emitSnapshot();
+
+    const unsubscribe = this.store.subscribeWorkspace(() => {
+      emitSnapshot();
+    });
+
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(`: ping ${Date.now()}\n\n`);
+      }
+    }, 10_000);
+
+    req.on("close", () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+    });
+  }
+
   private handleEventSse(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -812,37 +924,71 @@ export class AgyBridgeServer {
       Connection: "keep-alive"
     });
 
-    // Immediately load incremental desktop transcript.jsonl history when opening a desktop-synced conversation
-    this.adapter.syncTranscriptForConversation(conversationId);
-    this.adapter.registerLiveStream(conversationId);
-
-    const backlog = this.store.getEventsAfter(conversationId, afterSequence);
+    // Subscribe BEFORE sync so any schema_upgrade_v2 reset or concurrent hook event is never missed
     let lastSent = afterSequence;
-    if (backlog.length > 0) {
-      // Coalesce entire history replay into a single write syscall instead of N tiny TCP frames
-      const frames: string[] = [`: connected\n\n`];
-      for (const evt of backlog) {
-        frames.push(`id: ${evt.sequence}\nevent: agent_event\ndata: ${JSON.stringify(evt)}\n\n`);
-        lastSent = evt.sequence;
-      }
-      res.write(frames.join(""));
-    } else {
-      res.write(`: connected\n\n`);
-    }
+    let replaying = true;
+    const queuedLive: import("./types.ts").AgentEventEnvelope[] = [];
 
-    const unsubscribe = this.store.subscribe(conversationId, (evt) => {
+    const writeEnvelope = (evt: import("./types.ts").AgentEventEnvelope) => {
+      if (res.writableEnded || res.destroyed) return;
       if (evt.sequence <= lastSent) return;
       lastSent = evt.sequence;
       res.write(`id: ${evt.sequence}\nevent: agent_event\ndata: ${JSON.stringify(evt)}\n\n`);
+    };
+
+    const unsubscribe = this.store.subscribe(conversationId, (evt) => {
+      if (replaying) {
+        queuedLive.push(evt);
+        return;
+      }
+      writeEnvelope(evt);
     });
 
+    const unsubscribeReset = this.store.subscribeReset(conversationId, (reason) => {
+      if (res.writableEnded || res.destroyed) return;
+      lastSent = 0;
+      res.write(`event: stream_reset\ndata: ${JSON.stringify({ conversationId, reason })}\n\n`);
+    });
+
+    // Immediately load incremental desktop transcript.jsonl history (may trigger v1 -> v2 upgrade cleanly)
+    this.adapter.syncTranscriptForConversation(conversationId);
+    this.adapter.registerLiveStream(conversationId);
+
+    // Unbounded backlog replay in coalesced chunks (fixes the 1000-event truncation black hole!)
+    const backlog = this.store.getEventsAfter(conversationId, lastSent, 0);
+    res.write(`: connected\n\n`);
+    if (backlog.length > 0) {
+      const BATCH_SIZE = 400;
+      for (let i = 0; i < backlog.length; i += BATCH_SIZE) {
+        const slice = backlog.slice(i, i + BATCH_SIZE);
+        const frames: string[] = [];
+        for (const evt of slice) {
+          if (evt.sequence <= lastSent) continue;
+          frames.push(`id: ${evt.sequence}\nevent: agent_event\ndata: ${JSON.stringify(evt)}\n\n`);
+          lastSent = evt.sequence;
+        }
+        if (frames.length > 0 && !res.writableEnded && !res.destroyed) {
+          res.write(frames.join(""));
+        }
+      }
+    }
+
+    replaying = false;
+    for (const evt of queuedLive) {
+      writeEnvelope(evt);
+    }
+    queuedLive.length = 0;
+
     const heartbeat = setInterval(() => {
-      res.write(`: ping ${Date.now()}\n\n`);
-    }, 15_000);
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(`: ping ${Date.now()}\n\n`);
+      }
+    }, 8_000);
 
     req.on("close", () => {
       clearInterval(heartbeat);
       unsubscribe();
+      unsubscribeReset();
       this.adapter.unregisterLiveStream(conversationId);
     });
   }

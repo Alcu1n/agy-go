@@ -49,8 +49,8 @@ public struct QRCodeScannerSheet: View {
                         Image(systemName: "xmark")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(.white)
-                            .frame(width: 38, height: 38)
-                            .background(.ultraThinMaterial, in: Circle())
+                            .frame(width: 40, height: 40)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                     }
 
                     Spacer()
@@ -64,8 +64,8 @@ public struct QRCodeScannerSheet: View {
                             Image(systemName: isTorchOn ? "flashlight.on.fill" : "flashlight.off.fill")
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(isTorchOn ? AgyTheme.warning : .white)
-                                .frame(width: 38, height: 38)
-                                .background(.ultraThinMaterial, in: Circle())
+                                .frame(width: 40, height: 40)
+                                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                         }
                     }
                     #endif
@@ -91,14 +91,14 @@ public struct QRCodeScannerSheet: View {
             Spacer()
 
             ZStack {
-                RoundedRectangle(cornerRadius: 26, style: .continuous)
+                RoundedRectangle(cornerRadius: 30, style: .continuous)
                     .strokeBorder(
                         hasLockedOn ? AgyTheme.success : Color.white.opacity(0.85),
                         lineWidth: hasLockedOn ? 3.5 : 2
                     )
                     .frame(width: 248, height: 248)
                     .background(
-                        RoundedRectangle(cornerRadius: 26, style: .continuous)
+                        RoundedRectangle(cornerRadius: 30, style: .continuous)
                             .fill(hasLockedOn ? AgyTheme.success.opacity(0.14) : Color.clear)
                     )
                     .animation(.spring(response: 0.28, dampingFraction: 0.78), value: hasLockedOn)
@@ -112,11 +112,11 @@ public struct QRCodeScannerSheet: View {
             }
 
             Text(hintText)
-                .font(.system(size: 15, weight: .medium))
+                .font(.system(size: 14.5, weight: .medium))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 18)
                 .padding(.vertical, 10)
-                .background(.ultraThinMaterial, in: Capsule())
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
             Spacer()
         }
@@ -188,7 +188,7 @@ public struct QRCodeScannerSheet: View {
 #if !targetEnvironment(simulator)
 private struct CameraPreviewRepresentable: UIViewControllerRepresentable {
     let isTorchOn: Bool
-    let onCode: (String) -> Void
+    let onCode: @MainActor @Sendable (String) -> Void
 
     func makeUIViewController(context: Context) -> QRScannerViewController {
         let vc = QRScannerViewController()
@@ -201,48 +201,35 @@ private struct CameraPreviewRepresentable: UIViewControllerRepresentable {
     }
 }
 
-private final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
-    var onCode: ((String) -> Void)?
-    private let session = AVCaptureSession()
+private final class QRMetadataCaptureController: NSObject, AVCaptureMetadataOutputObjectsDelegate, @unchecked Sendable {
+    let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "com.agygo.qr.session")
-    private var previewLayer: AVCaptureVideoPreviewLayer?
     private var hasConfigured = false
+    private let lock = NSLock()
+    private var onCodeHandler: (@MainActor @Sendable (String) -> Void)?
 
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = .black
-        let preview = AVCaptureVideoPreviewLayer(session: session)
-        preview.videoGravity = .resizeAspectFill
-        preview.frame = view.bounds
-        view.layer.addSublayer(preview)
-        self.previewLayer = preview
+    func setOnCode(_ handler: (@MainActor @Sendable (String) -> Void)?) {
+        lock.lock()
+        onCodeHandler = handler
+        lock.unlock()
+    }
 
+    func start() {
         sessionQueue.async { [weak self] in
-            self?.configureSessionIfNeeded()
-            self?.session.startRunning()
+            guard let self else { return }
+            self.configureSessionIfNeeded()
+            if !self.session.isRunning {
+                self.session.startRunning()
+            }
         }
     }
 
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        previewLayer?.frame = view.bounds
-    }
-
-    override func viewWillDisappear(_ animated: Bool) {
-        super.viewWillDisappear(animated)
+    func stop() {
         sessionQueue.async { [weak self] in
-            self?.session.stopRunning()
-        }
-    }
-
-    func setTorch(_ on: Bool) {
-        guard let device = AVCaptureDevice.default(for: .video), device.hasTorch else { return }
-        do {
-            try device.lockForConfiguration()
-            device.torchMode = on ? .on : .off
-            device.unlockForConfiguration()
-        } catch {
-            // ignore
+            guard let self else { return }
+            if self.session.isRunning {
+                self.session.stopRunning()
+            }
         }
     }
 
@@ -268,7 +255,54 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
     ) {
         guard let readable = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
               let value = readable.stringValue, !value.isEmpty else { return }
-        onCode?(value)
+        lock.lock()
+        let handler = onCodeHandler
+        lock.unlock()
+        guard let handler else { return }
+        Task { @MainActor in
+            handler(value)
+        }
+    }
+}
+
+@MainActor
+private final class QRScannerViewController: UIViewController {
+    var onCode: (@MainActor @Sendable (String) -> Void)? {
+        didSet { controller.setOnCode(onCode) }
+    }
+    private let controller = QRMetadataCaptureController()
+    private var previewLayer: AVCaptureVideoPreviewLayer?
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        let preview = AVCaptureVideoPreviewLayer(session: controller.session)
+        preview.videoGravity = .resizeAspectFill
+        preview.frame = view.bounds
+        view.layer.addSublayer(preview)
+        self.previewLayer = preview
+        controller.start()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        previewLayer?.frame = view.bounds
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        controller.stop()
+    }
+
+    func setTorch(_ on: Bool) {
+        guard let device = AVCaptureDevice.default(for: .video), device.hasTorch else { return }
+        do {
+            try device.lockForConfiguration()
+            device.torchMode = on ? .on : .off
+            device.unlockForConfiguration()
+        } catch {
+            // ignore
+        }
     }
 }
 #endif

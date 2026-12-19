@@ -1,6 +1,8 @@
 import SwiftUI
 import UIKit
 
+/// Streamlined Monolith Squircle Pairing Sheet:
+/// Zero filler prose, concentric continuous superellipses throughout.
 public struct PairingSheetView: View {
     @Bindable var store: AgyAppStore
     @Environment(\.dismiss) private var dismiss
@@ -18,6 +20,7 @@ public struct PairingSheetView: View {
     @State private var pairedSuccessHostName: String?
     @State private var errorMessage: String?
     @State private var presentedAuthURL: URL?
+    @State private var awaitingUserTailscaleAuth = false
     @State private var radarPulse = false
 
     @FocusState private var isCodeFieldFocused: Bool
@@ -36,7 +39,7 @@ public struct PairingSheetView: View {
                         .transition(.opacity.combined(with: .scale(scale: 0.94)))
                 } else {
                     ScrollView {
-                        VStack(spacing: 20) {
+                        VStack(spacing: 16) {
                             heroHeader
 
                             if let clipPayload = clipboardPairingPayload {
@@ -62,8 +65,8 @@ public struct PairingSheetView: View {
 
                             advancedManualFoldout
                         }
-                        .padding(.horizontal, 18)
-                        .padding(.top, 8)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 4)
                         .padding(.bottom, 32)
                     }
                     .scrollDismissesKeyboard(.interactively)
@@ -100,7 +103,10 @@ public struct PairingSheetView: View {
                 }
             }
             .onChange(of: ts.authURL) { _, newURL in
-                presentedAuthURL = newURL
+                if awaitingUserTailscaleAuth, let newURL {
+                    awaitingUserTailscaleAuth = false
+                    presentedAuthURL = newURL
+                }
             }
             .sheet(isPresented: $isShowingScanner) {
                 QRCodeScannerSheet { scanned in
@@ -114,32 +120,28 @@ public struct PairingSheetView: View {
         }
     }
 
-    // MARK: - Hero
+    // MARK: - Hero (Zero Filler Prose)
 
     private var heroHeader: some View {
         VStack(spacing: 12) {
             ZStack {
-                Circle()
-                    .fill(AgyTheme.accent.opacity(0.11))
-                    .frame(width: 68, height: 68)
-                AgyMarkGlyph(size: 30, tint: AgyTheme.accent)
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(AgyTheme.accent.opacity(0.12))
+                    .frame(width: 62, height: 62)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .strokeBorder(AgyTheme.accent.opacity(0.22), lineWidth: 1)
+                    )
+                AgyMarkGlyph(size: 28, tint: AgyTheme.accent)
             }
-            .padding(.top, 2)
 
-            VStack(spacing: 5) {
-                Text("连接你的 Mac")
-                    .font(.system(size: 24, weight: .bold))
-                    .tracking(-0.4)
-                    .foregroundStyle(.primary)
-
-                Text("打开 Mac 菜单栏上的 Agy Go Bridge，\n即可自动发现、扫码或输入配对码")
-                    .font(.system(size: 14))
-                    .foregroundStyle(AgyTheme.subtleText)
-                    .multilineTextAlignment(.center)
-                    .lineSpacing(3)
-            }
+            Text("连接 Mac")
+                .font(.system(size: 24, weight: .bold))
+                .tracking(-0.4)
+                .foregroundStyle(.primary)
         }
-        .padding(.bottom, 2)
+        .padding(.top, 4)
+        .padding(.bottom, 4)
     }
 
     // MARK: - Smart Clipboard Detection Banner
@@ -152,14 +154,14 @@ public struct PairingSheetView: View {
                 Image(systemName: "doc.on.clipboard.fill")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(AgyTheme.accent)
-                    .frame(width: 34, height: 34)
-                    .background(AgyTheme.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .frame(width: 36, height: 36)
+                    .background(AgyTheme.accent.opacity(0.13), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("检测到配对链接")
-                        .font(.system(size: 14, weight: .semibold))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(clipboardHostHint)
+                        .font(.system(size: 14.5, weight: .semibold))
                         .foregroundStyle(.primary)
-                    Text("轻点立即连接 \(clipboardHostHint)")
+                    Text("剪贴板配对链接")
                         .font(.system(size: 12))
                         .foregroundStyle(AgyTheme.subtleText)
                 }
@@ -172,79 +174,67 @@ public struct PairingSheetView: View {
                     Text("连接")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(AgyTheme.accent, in: Capsule())
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(AgyTheme.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
             }
-            .padding(12)
-            .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(AgyTheme.accent.opacity(0.32), lineWidth: 1)
-            )
+            .padding(14)
+            .agySquircle(radius: 22, stroke: AgyTheme.accent.opacity(0.35))
         }
         .buttonStyle(.plain)
         .disabled(isPairing)
     }
 
-    // MARK: - Nearby Mac Discovery Card
+    // MARK: - Nearby Mac Discovery
 
     private var nearbyMacsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             Text("附近的 Mac")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(AgyTheme.subtleText)
                 .padding(.horizontal, 4)
 
             if store.transport.discoveredHosts.isEmpty {
-                HStack(spacing: 14) {
+                HStack(spacing: 13) {
                     ZStack {
-                        Circle()
-                            .stroke(AgyTheme.accent.opacity(0.28), lineWidth: 1.5)
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .stroke(AgyTheme.accent.opacity(0.32), lineWidth: 1.4)
                             .frame(width: 38, height: 38)
-                            .scaleEffect(radarPulse ? 1.28 : 0.72)
-                            .opacity(radarPulse ? 0 : 0.9)
+                            .scaleEffect(radarPulse ? 1.24 : 0.84)
+                            .opacity(radarPulse ? 0 : 0.85)
                             .animation(.easeOut(duration: 1.8).repeatForever(autoreverses: false), value: radarPulse)
-                        Circle()
-                            .fill(AgyTheme.accent.opacity(0.14))
-                            .frame(width: 34, height: 34)
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(AgyTheme.accent.opacity(0.13))
+                            .frame(width: 38, height: 38)
                         Image(systemName: "wave.3.right")
-                            .font(.system(size: 15, weight: .medium))
+                            .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(AgyTheme.accent)
                     }
                     .frame(width: 40, height: 40)
 
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("正在搜索同一 Wi-Fi 下的 Mac…")
-                            .font(.system(size: 14.5, weight: .medium))
-                            .foregroundStyle(.primary)
-                        Text("确认 Mac 和 iPhone 处于同一局域网")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(AgyTheme.subtleText)
-                    }
+                    Text("正在搜索局域网…")
+                        .font(.system(size: 14.5, weight: .medium))
+                        .foregroundStyle(.primary)
+
                     Spacer()
                 }
                 .padding(14)
-                .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(AgyTheme.hairline, lineWidth: 1)
-                )
+                .agySquircle(radius: 22)
             } else {
-                VStack(spacing: 8) {
+                VStack(spacing: 10) {
                     ForEach(store.transport.discoveredHosts) { discovered in
                         HStack(spacing: 12) {
                             ZStack {
-                                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                    .fill(AgyTheme.accent.opacity(0.14))
+                                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                    .fill(AgyTheme.accent.opacity(0.13))
                                     .frame(width: 42, height: 42)
                                 Image(systemName: "desktopcomputer")
-                                    .font(.system(size: 19, weight: .medium))
+                                    .font(.system(size: 18, weight: .medium))
                                     .foregroundStyle(AgyTheme.accent)
                             }
 
-                            VStack(alignment: .leading, spacing: 3) {
+                            VStack(alignment: .leading, spacing: 2) {
                                 Text(discovered.displayName)
                                     .font(.system(size: 15.5, weight: .semibold))
                                     .foregroundStyle(.primary)
@@ -253,7 +243,7 @@ public struct PairingSheetView: View {
                                     Circle()
                                         .fill(AgyTheme.success)
                                         .frame(width: 6, height: 6)
-                                    Text("局域网直连 · \(discovered.connectableHost)")
+                                    Text(discovered.connectableHost)
                                         .font(AgyTheme.monoSmall)
                                         .foregroundStyle(AgyTheme.subtleText)
                                         .lineLimit(1)
@@ -274,41 +264,38 @@ public struct PairingSheetView: View {
                                     )
                                 }
                             } label: {
-                                if isPairing {
-                                    ProgressView()
-                                        .tint(.white)
-                                        .controlSize(.small)
-                                        .frame(width: 64, height: 32)
-                                } else {
-                                    Text("连接")
-                                        .font(.system(size: 13.5, weight: .semibold))
-                                        .foregroundStyle(.white)
-                                        .frame(width: 64, height: 32)
+                                Group {
+                                    if isPairing {
+                                        ProgressView()
+                                            .tint(.white)
+                                            .controlSize(.small)
+                                    } else {
+                                        Text("连接")
+                                            .font(.system(size: 13.5, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                    }
                                 }
+                                .frame(width: 64, height: 34)
+                                .background(AgyTheme.accent, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                             }
-                            .background(AgyTheme.accent, in: Capsule())
+                            .buttonStyle(.plain)
                             .disabled(isPairing)
                         }
                         .padding(14)
-                        .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .strokeBorder(AgyTheme.hairline, lineWidth: 1)
-                        )
+                        .agySquircle(radius: 22)
                     }
                 }
             }
         }
     }
 
-    // MARK: - Side-by-Side Fast Pairing Methods
+    // MARK: - Side-by-Side Superellipse Tiles
 
     private var quickMethodGrid: some View {
         HStack(spacing: 12) {
             methodTile(
                 icon: "qrcode.viewfinder",
-                title: "扫一扫配对",
-                subtitle: "对准 Mac 二维码",
+                title: "扫一扫",
                 isActive: false
             ) {
                 AgyHaptics.lightTap()
@@ -317,8 +304,7 @@ public struct PairingSheetView: View {
 
             methodTile(
                 icon: "number.square",
-                title: "输入配对码",
-                subtitle: "6 位一次性数字",
+                title: "6 位配对码",
                 isActive: isShowingCodeEntry
             ) {
                 AgyHaptics.selection()
@@ -335,56 +321,41 @@ public struct PairingSheetView: View {
     private func methodTile(
         icon: String,
         title: String,
-        subtitle: String,
         isActive: Bool,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 11) {
                 Image(systemName: icon)
-                    .font(.system(size: 20, weight: .medium))
+                    .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(isActive ? .white : AgyTheme.accent)
                     .frame(width: 38, height: 38)
                     .background(
                         isActive ? AgyTheme.accent : AgyTheme.accent.opacity(0.12),
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                     )
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundStyle(.primary)
-                    Text(subtitle)
-                        .font(.system(size: 12))
-                        .foregroundStyle(AgyTheme.subtleText)
-                }
+                Text(title)
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
-            .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(isActive ? AgyTheme.accent.opacity(0.6) : AgyTheme.hairline, lineWidth: isActive ? 1.5 : 1)
+            .padding(12)
+            .agySquircle(
+                radius: 20,
+                stroke: isActive ? AgyTheme.accent.opacity(0.65) : AgyTheme.hairline,
+                lineWidth: isActive ? 1.5 : 1
             )
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - 6-Digit PIN Card
+    // MARK: - 6-Digit PIN Entry (Concentric Superellipses)
 
     private var pinCodeCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("输入 Mac 菜单栏上的 6 位配对码")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.primary)
-                Spacer()
-                if isPairing {
-                    ProgressView().controlSize(.small)
-                }
-            }
-
-            // Hidden real text field powering crisp segmented digit boxes
+        VStack(alignment: .leading, spacing: 12) {
             ZStack {
                 TextField("", text: Binding(
                     get: { pairingCodeDigits },
@@ -415,9 +386,9 @@ public struct PairingSheetView: View {
                             .foregroundStyle(.primary)
                             .frame(maxWidth: .infinity)
                             .frame(height: 52)
-                            .background(AgyTheme.elevatedSurface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .background(AgyTheme.elevatedSurface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                RoundedRectangle(cornerRadius: 13, style: .continuous)
                                     .strokeBorder(
                                         isFocusedSlot ? AgyTheme.accent : AgyTheme.hairline,
                                         lineWidth: isFocusedSlot ? 1.6 : 1
@@ -432,241 +403,256 @@ public struct PairingSheetView: View {
             }
 
             HStack(spacing: 8) {
-                Image(systemName: "desktopcomputer")
-                    .font(.system(size: 12))
-                    .foregroundStyle(AgyTheme.subtleText)
-                TextField("Mac IP 或 Tailscale 地址", text: $manualHost)
+                TextField("Mac IP", text: $manualHost)
                     .font(AgyTheme.monoSmall)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                Button("验证配对") {
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 9)
+                    .background(AgyTheme.elevatedSurface.opacity(0.75), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                Button {
                     Task { await submitPairingCode() }
+                } label: {
+                    Group {
+                        if isPairing {
+                            ProgressView().tint(.white).controlSize(.small)
+                        } else {
+                            Text("配对")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .frame(width: 60, height: 36)
+                    .background(
+                        (pairingCodeDigits.count == 6 ? AgyTheme.accent : AgyTheme.accent.opacity(0.35)),
+                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    )
                 }
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(pairingCodeDigits.count == 6 ? AgyTheme.accent : AgyTheme.subtleText)
+                .buttonStyle(.plain)
                 .disabled(pairingCodeDigits.count != 6 || isPairing)
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 8)
-            .background(AgyTheme.elevatedSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .padding(14)
-        .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(AgyTheme.hairline, lineWidth: 1)
-        )
+        .agySquircle(radius: 22)
     }
 
-    // MARK: - Tailscale Remote Section
+    // MARK: - Tailscale Remote
 
     private var tailscaleRemoteSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("远程连接 (不在同一 Wi-Fi)")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(AgyTheme.subtleText)
-                .padding(.horizontal, 4)
-
-            VStack(spacing: 0) {
-                if !ts.state.isBusyOrRunning {
+        VStack(spacing: 0) {
+            if !ts.state.isBusyOrRunning {
+                Button {
+                    awaitingUserTailscaleAuth = true
+                    Task {
+                        AgyHaptics.mediumTap()
+                        await ts.start()
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .fill(AgyTheme.accent.opacity(0.12))
+                                .frame(width: 36, height: 36)
+                            Image(systemName: "network.badge.shield.half.filled")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(AgyTheme.accent)
+                        }
+                        Text("Tailscale 远程连接")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(14)
+                }
+                .buttonStyle(.plain)
+            } else if let authURL = ts.authURL {
+                Button {
+                    presentedAuthURL = authURL
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "safari.fill")
+                            .foregroundStyle(AgyTheme.accent)
+                            .frame(width: 30)
+                        Text("登录 Tailscale")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: "arrow.up.right")
+                            .font(.caption)
+                            .foregroundStyle(AgyTheme.accent)
+                    }
+                    .padding(14)
+                }
+                .buttonStyle(.plain)
+            } else if !ts.isRunning {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("正在接入 Tailscale…")
+                        .font(.system(size: 14))
+                        .foregroundStyle(AgyTheme.subtleText)
+                    Spacer()
+                }
+                .padding(14)
+            } else if ts.peers.isEmpty {
+                HStack {
+                    Text("Tailscale · \(ts.selfIPv4 ?? "在线")")
+                        .font(AgyTheme.monoSmall)
+                        .foregroundStyle(AgyTheme.subtleText)
+                    Spacer()
+                    Button("刷新") {
+                        Task { await ts.refreshStatusNow() }
+                    }
+                    .font(.system(size: 13, weight: .semibold))
+                }
+                .padding(14)
+            } else {
+                ForEach(Array(ts.peers.filter { !$0.ipv4.isEmpty }.prefix(5).enumerated()), id: \.element.id) { index, peer in
+                    if index > 0 {
+                        Divider().overlay(AgyTheme.hairline).padding(.leading, 52)
+                    }
                     Button {
+                        manualHost = peer.ipv4
+                        store.transport.tailscaleEngine = .embedded
                         Task {
-                            AgyHaptics.mediumTap()
-                            await ts.start()
+                            await quickPairDirect(
+                                host: peer.ipv4,
+                                port: 47831,
+                                friendlyName: peer.displayName,
+                                preferEmbeddedTailscale: true
+                            )
                         }
                     } label: {
                         HStack(spacing: 12) {
-                            Image(systemName: "network.badge.shield.half.filled")
-                                .font(.system(size: 17))
-                                .foregroundStyle(AgyTheme.accent)
-                                .frame(width: 30)
+                            Image(systemName: peer.osIcon)
+                                .foregroundStyle(peer.online ? AgyTheme.success : .secondary)
+                                .frame(width: 28)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("启用内置 Tailscale 发现远程 Mac")
-                                    .font(.system(size: 14.5, weight: .medium))
-                                    .foregroundStyle(.primary)
-                                Text("外出 5G / 异地直连家中电脑")
-                                    .font(.system(size: 12))
+                                HStack(spacing: 5) {
+                                    Text(peer.displayName)
+                                        .font(.system(size: 14.5, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                    Circle()
+                                        .fill(peer.online ? AgyTheme.success : Color.secondary.opacity(0.35))
+                                        .frame(width: 6, height: 6)
+                                }
+                                Text(peer.ipv4)
+                                    .font(AgyTheme.monoSmall)
                                     .foregroundStyle(AgyTheme.subtleText)
                             }
                             Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(.tertiary)
-                        }
-                        .padding(14)
-                    }
-                    .buttonStyle(.plain)
-                } else if let authURL = ts.authURL {
-                    Button {
-                        presentedAuthURL = authURL
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "safari.fill")
-                                .foregroundStyle(AgyTheme.accent)
-                                .frame(width: 30)
-                            Text("打开网页完成 Tailscale 登录")
-                                .font(.system(size: 14.5, weight: .semibold))
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            Image(systemName: "arrow.up.right")
-                                .font(.caption)
+                            Text("连接")
+                                .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(AgyTheme.accent)
                         }
-                        .padding(14)
+                        .padding(13)
                     }
                     .buttonStyle(.plain)
-                } else if !ts.isRunning {
-                    HStack(spacing: 10) {
-                        ProgressView().controlSize(.small)
-                        Text("正在接入 Tailnet…")
-                            .font(.system(size: 14))
-                            .foregroundStyle(AgyTheme.subtleText)
-                        Spacer()
-                    }
-                    .padding(14)
-                } else if ts.peers.isEmpty {
-                    HStack {
-                        Text("Tailscale 已在线 (\(ts.selfIPv4 ?? "100.x"))，暂未发现电脑")
-                            .font(.system(size: 13))
-                            .foregroundStyle(AgyTheme.subtleText)
-                        Spacer()
-                        Button("刷新") {
-                            Task { await ts.refreshStatusNow() }
-                        }
-                        .font(.system(size: 13, weight: .medium))
-                    }
-                    .padding(14)
-                } else {
-                    ForEach(Array(ts.peers.filter { !$0.ipv4.isEmpty }.prefix(5).enumerated()), id: \.element.id) { index, peer in
-                        if index > 0 {
-                            Divider().padding(.leading, 52)
-                        }
-                        Button {
-                            manualHost = peer.ipv4
-                            store.transport.tailscaleEngine = .embedded
-                            Task {
-                                await quickPairDirect(
-                                    host: peer.ipv4,
-                                    port: 47831,
-                                    friendlyName: peer.displayName,
-                                    preferEmbeddedTailscale: true
-                                )
-                            }
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: peer.osIcon)
-                                    .foregroundStyle(peer.online ? AgyTheme.success : .secondary)
-                                    .frame(width: 28)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(peer.displayName)
-                                            .font(.system(size: 14.5, weight: .medium))
-                                            .foregroundStyle(.primary)
-                                        Circle()
-                                            .fill(peer.online ? AgyTheme.success : Color.secondary.opacity(0.35))
-                                            .frame(width: 6, height: 6)
-                                    }
-                                    Text(peer.ipv4)
-                                        .font(AgyTheme.monoSmall)
-                                        .foregroundStyle(AgyTheme.subtleText)
-                                }
-                                Spacer()
-                                Text("连接")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(AgyTheme.accent)
-                            }
-                            .padding(13)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isPairing)
-                    }
+                    .disabled(isPairing)
                 }
             }
-            .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(AgyTheme.hairline, lineWidth: 1)
-            )
         }
+        .agySquircle(radius: 22)
     }
 
-    // MARK: - Advanced Manual Foldout
+    // MARK: - Manual Foldout
 
     private var advancedManualFoldout: some View {
-        DisclosureGroup(isExpanded: $isShowingAdvanced) {
-            VStack(spacing: 12) {
-                HStack(spacing: 10) {
-                    TextField("Mac 地址 (如 192.168.1.202)", text: $manualHost)
-                        .font(AgyTheme.monoSmall)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .background(AgyTheme.elevatedSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                    TextField("端口", text: $manualPort)
-                        .font(AgyTheme.monoSmall)
-                        .keyboardType(.numberPad)
-                        .multilineTextAlignment(.center)
-                        .frame(width: 72)
-                        .padding(.vertical, 10)
-                        .background(AgyTheme.elevatedSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        VStack(spacing: 0) {
+            Button {
+                AgyHaptics.selection()
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                    isShowingAdvanced.toggle()
                 }
-
-                Button {
-                    Task {
-                        await quickPairDirect(
-                            host: manualHost,
-                            port: Int(manualPort) ?? 47831,
-                            friendlyName: manualHost,
-                            preferEmbeddedTailscale: false
-                        )
-                    }
-                } label: {
-                    Text("直连并自动配对")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
+            } label: {
+                HStack {
+                    Text("手动连接")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(AgyTheme.subtleText)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(isShowingAdvanced ? 90 : 0))
                 }
-                .buttonStyle(.bordered)
-                .tint(AgyTheme.accent)
-                .disabled(manualHost.trimmingCharacters(in: .whitespaces).isEmpty || isPairing)
-
-                Divider().opacity(0.6)
-
-                TextEditor(text: $qrJsonInput)
-                    .font(AgyTheme.monoSmall)
-                    .frame(minHeight: 72)
-                    .padding(6)
-                    .scrollContentBackground(.hidden)
-                    .background(AgyTheme.elevatedSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                Button {
-                    Task { await pairFromAnyPayload(qrJsonInput) }
-                } label: {
-                    Text("使用配对链接或 JSON 连接")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(AgyTheme.accent)
-                .disabled(qrJsonInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isPairing)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 14)
+                .contentShape(Rectangle())
             }
-            .padding(.top, 12)
-        } label: {
-            Text("手动输入地址或配对链接")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(AgyTheme.subtleText)
+            .buttonStyle(.plain)
+
+            if isShowingAdvanced {
+                VStack(spacing: 10) {
+                    Divider().overlay(AgyTheme.hairline)
+
+                    HStack(spacing: 8) {
+                        TextField("IP / 主机名", text: $manualHost)
+                            .font(AgyTheme.monoSmall)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(AgyTheme.elevatedSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                        TextField("47831", text: $manualPort)
+                            .font(AgyTheme.monoSmall)
+                            .keyboardType(.numberPad)
+                            .multilineTextAlignment(.center)
+                            .frame(width: 68)
+                            .padding(.vertical, 10)
+                            .background(AgyTheme.elevatedSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+
+                    Button {
+                        Task {
+                            await quickPairDirect(
+                                host: manualHost,
+                                port: Int(manualPort) ?? 47831,
+                                friendlyName: manualHost,
+                                preferEmbeddedTailscale: false
+                            )
+                        }
+                    } label: {
+                        Text("直连配对")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(AgyTheme.accent)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(AgyTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(manualHost.trimmingCharacters(in: .whitespaces).isEmpty || isPairing)
+
+                    Divider().overlay(AgyTheme.hairline)
+
+                    TextEditor(text: $qrJsonInput)
+                        .font(AgyTheme.monoSmall)
+                        .frame(minHeight: 68)
+                        .padding(6)
+                        .scrollContentBackground(.hidden)
+                        .background(AgyTheme.elevatedSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                    Button {
+                        Task { await pairFromAnyPayload(qrJsonInput) }
+                    } label: {
+                        Text("链接 / JSON 配对")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(AgyTheme.accent)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(qrJsonInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isPairing)
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 14)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .tint(AgyTheme.subtleText)
-        .background(AgyTheme.surface.opacity(0.75), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(AgyTheme.hairline, lineWidth: 1)
-        )
+        .agySquircle(radius: 20, fill: AgyTheme.surface.opacity(0.85))
     }
 
     // MARK: - Feedback Views
@@ -682,27 +668,23 @@ public struct PairingSheetView: View {
             Spacer()
         }
         .padding(12)
-        .background(AgyTheme.danger.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(AgyTheme.danger.opacity(0.24), lineWidth: 1)
-        )
+        .agySquircle(radius: 16, fill: AgyTheme.danger.opacity(0.10), stroke: AgyTheme.danger.opacity(0.24))
     }
 
     private func successConfirmationView(hostName: String) -> some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 14) {
             ZStack {
-                Circle()
-                    .fill(AgyTheme.success.opacity(0.15))
-                    .frame(width: 82, height: 82)
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 50))
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .fill(AgyTheme.success.opacity(0.14))
+                    .frame(width: 78, height: 78)
+                Image(systemName: "checkmark")
+                    .font(.system(size: 34, weight: .bold))
                     .foregroundStyle(AgyTheme.success)
             }
             Text("已连接")
-                .font(.system(size: 24, weight: .bold))
+                .font(.system(size: 22, weight: .bold))
             Text(hostName)
-                .font(.system(size: 15.5, weight: .medium))
+                .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(AgyTheme.subtleText)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -741,10 +723,8 @@ public struct PairingSheetView: View {
         isPairing = true
         errorMessage = nil
         let targetHost = manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        if targetHost.isEmpty {
-            if let discovered = store.transport.discoveredHosts.first {
-                manualHost = discovered.connectableHost
-            }
+        if targetHost.isEmpty, let discovered = store.transport.discoveredHosts.first {
+            manualHost = discovered.connectableHost
         }
         do {
             try await store.pairWithCode(
@@ -780,7 +760,7 @@ public struct PairingSheetView: View {
         if ok {
             await finishWithSuccess(store.activeHost?.hostName ?? friendlyName)
         } else {
-            errorMessage = "无法连接到 \(friendlyName)，请确认 Mac 菜单栏上的 Agy Go Bridge 处于「在线」状态"
+            errorMessage = "无法连接 \(friendlyName)"
             AgyHaptics.error()
         }
     }

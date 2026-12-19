@@ -7,7 +7,8 @@ import type {
   Conversation,
   HostSettings,
   Project,
-  RunState
+  RunState,
+  TranscriptCursorRow
 } from "./types.ts";
 
 export const DEFAULT_HOST_SETTINGS: HostSettings = {
@@ -23,11 +24,16 @@ export const DEFAULT_HOST_SETTINGS: HostSettings = {
 };
 
 type EventListener = (event: AgentEventEnvelope) => void;
+type ResetListener = (reason: string) => void;
+type WorkspaceChangeListener = () => void;
 
 export class EventStore {
   private readonly db: DatabaseSync;
   private listeners: Map<string, Set<EventListener>> = new Map();
+  private resetListeners: Map<string, Set<ResetListener>> = new Map();
   private globalListeners: Set<EventListener> = new Set();
+  private workspaceListeners: Set<WorkspaceChangeListener> = new Set();
+  private workspaceEmitTimer: NodeJS.Timeout | null = null;
 
   constructor(dataDir: string) {
     fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -88,11 +94,41 @@ export class EventStore {
         key TEXT PRIMARY KEY,
         value_json TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS transcript_cursors (
+        conversation_id TEXT PRIMARY KEY,
+        schema_version INTEGER NOT NULL DEFAULT 2,
+        last_step_index INTEGER NOT NULL DEFAULT -1,
+        file_offset INTEGER NOT NULL DEFAULT 0,
+        file_size INTEGER NOT NULL DEFAULT 0,
+        updated_at_ms INTEGER NOT NULL DEFAULT 0
+      );
     `);
   }
 
+  public notifyWorkspaceChanged(): void {
+    if (this.workspaceListeners.size === 0) return;
+    if (this.workspaceEmitTimer) return;
+    this.workspaceEmitTimer = setTimeout(() => {
+      this.workspaceEmitTimer = null;
+      for (const fn of this.workspaceListeners) {
+        try {
+          fn();
+        } catch {
+          // ignore subscriber errors
+        }
+      }
+    }, 120);
+  }
+
+  public subscribeWorkspace(listener: WorkspaceChangeListener): () => void {
+    this.workspaceListeners.add(listener);
+    return () => {
+      this.workspaceListeners.delete(listener);
+    };
+  }
+
   public upsertProject(project: Project): void {
-    // If a real desktop UUID project matches an older synthetic proj_* row by root_path, replace the synthetic one
     if (project.rootPath && !project.id.startsWith("proj_")) {
       this.db.prepare(`DELETE FROM projects WHERE root_path = ? AND id LIKE 'proj_%'`).run(project.rootPath);
     }
@@ -141,7 +177,19 @@ export class EventStore {
     };
   }
 
-  public upsertConversation(conv: Conversation): void {
+  public upsertConversation(conv: Conversation): boolean {
+    const prev = this.getConversation(conv.id);
+    const changed =
+      !prev ||
+      prev.title !== conv.title ||
+      prev.summary !== conv.summary ||
+      prev.runState !== conv.runState ||
+      prev.pinned !== conv.pinned ||
+      prev.starred !== conv.starred ||
+      prev.archived !== conv.archived ||
+      prev.projectId !== conv.projectId ||
+      Math.abs(prev.updatedAtMs - conv.updatedAtMs) >= 1000;
+
     const stmt = this.db.prepare(`
       INSERT INTO conversations (
         id, project_id, title, summary, run_state, model, effort,
@@ -149,6 +197,7 @@ export class EventStore {
         latest_sequence, created_at_ms, updated_at_ms, source
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
+        project_id = excluded.project_id,
         title = excluded.title,
         summary = excluded.summary,
         run_state = excluded.run_state,
@@ -160,7 +209,7 @@ export class EventStore {
         tags_json = excluded.tags_json,
         group_id = excluded.group_id,
         latest_sequence = MAX(conversations.latest_sequence, excluded.latest_sequence),
-        updated_at_ms = excluded.updated_at_ms
+        updated_at_ms = MAX(conversations.updated_at_ms, excluded.updated_at_ms)
     `);
     stmt.run(
       conv.id,
@@ -180,6 +229,10 @@ export class EventStore {
       conv.updatedAtMs,
       conv.source
     );
+    if (changed) {
+      this.notifyWorkspaceChanged();
+    }
+    return changed;
   }
 
   private mapConversation(r: Record<string, unknown>): Conversation {
@@ -246,8 +299,57 @@ export class EventStore {
 
   public deleteConversation(id: string): boolean {
     this.db.prepare(`DELETE FROM events WHERE conversation_id = ?`).run(id);
+    this.db.prepare(`DELETE FROM transcript_cursors WHERE conversation_id = ?`).run(id);
     const result = this.db.prepare(`DELETE FROM conversations WHERE id = ?`).run(id);
-    return Number(result.changes) > 0;
+    const deleted = Number(result.changes) > 0;
+    if (deleted) this.notifyWorkspaceChanged();
+    return deleted;
+  }
+
+  public resetConversationEvents(conversationId: string, reason = "schema_upgrade"): void {
+    this.db.prepare(`DELETE FROM events WHERE conversation_id = ?`).run(conversationId);
+    this.db.prepare(`DELETE FROM transcript_cursors WHERE conversation_id = ?`).run(conversationId);
+    this.db.prepare(`UPDATE conversations SET latest_sequence = 0 WHERE id = ?`).run(conversationId);
+    const set = this.resetListeners.get(conversationId);
+    if (set) {
+      for (const fn of set) {
+        try {
+          fn(reason);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  public getTranscriptCursor(conversationId: string): TranscriptCursorRow | null {
+    const r = this.db
+      .prepare(`SELECT * FROM transcript_cursors WHERE conversation_id = ?`)
+      .get(conversationId) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      conversationId: String(r.conversation_id),
+      schemaVersion: Number(r.schema_version),
+      lastStepIndex: Number(r.last_step_index),
+      fileOffset: Number(r.file_offset),
+      fileSize: Number(r.file_size),
+      updatedAtMs: Number(r.updated_at_ms)
+    };
+  }
+
+  public saveTranscriptCursor(row: TranscriptCursorRow): void {
+    this.db
+      .prepare(`
+        INSERT INTO transcript_cursors (conversation_id, schema_version, last_step_index, file_offset, file_size, updated_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(conversation_id) DO UPDATE SET
+          schema_version = excluded.schema_version,
+          last_step_index = excluded.last_step_index,
+          file_offset = excluded.file_offset,
+          file_size = excluded.file_size,
+          updated_at_ms = excluded.updated_at_ms
+      `)
+      .run(row.conversationId, row.schemaVersion, row.lastStepIndex, row.fileOffset, row.fileSize, row.updatedAtMs);
   }
 
   public checkIdempotency(clientMsgId: string): number | null {
@@ -279,6 +381,12 @@ export class EventStore {
       this.db
         .prepare(`UPDATE conversations SET run_state = ?, latest_sequence = ?, updated_at_ms = ? WHERE id = ?`)
         .run(payload.state, sequence, now, conversationId);
+      this.notifyWorkspaceChanged();
+    } else if (payload.type === "userMessage") {
+      this.db
+        .prepare(`UPDATE conversations SET latest_sequence = ?, updated_at_ms = ? WHERE id = ?`)
+        .run(sequence, now, conversationId);
+      this.notifyWorkspaceChanged();
     } else {
       this.db
         .prepare(`UPDATE conversations SET latest_sequence = ?, updated_at_ms = ? WHERE id = ?`)
@@ -301,10 +409,18 @@ export class EventStore {
     return envelope;
   }
 
-  public getEventsAfter(conversationId: string, afterSequence: number, limit = 1000): AgentEventEnvelope[] {
-    const rows = this.db
-      .prepare(`SELECT * FROM events WHERE conversation_id = ? AND sequence > ? ORDER BY sequence ASC LIMIT ?`)
-      .all(conversationId, afterSequence, limit) as Record<string, unknown>[];
+  /**
+   * Fetches events strictly after `afterSequence`.
+   * When `limit <= 0`, returns ALL events after `afterSequence` (no silent 1000-event truncation!).
+   */
+  public getEventsAfter(conversationId: string, afterSequence: number, limit = 0): AgentEventEnvelope[] {
+    const rows = (limit > 0
+      ? this.db
+          .prepare(`SELECT * FROM events WHERE conversation_id = ? AND sequence > ? ORDER BY sequence ASC LIMIT ?`)
+          .all(conversationId, afterSequence, limit)
+      : this.db
+          .prepare(`SELECT * FROM events WHERE conversation_id = ? AND sequence > ? ORDER BY sequence ASC`)
+          .all(conversationId, afterSequence)) as Record<string, unknown>[];
     return rows.map((r) => ({
       sequence: Number(r.sequence),
       timestampMs: Number(r.timestamp_ms),
@@ -312,6 +428,30 @@ export class EventStore {
       turnId: String(r.turn_id),
       payload: JSON.parse(String(r.payload_json)) as AgentEventPayload
     }));
+  }
+
+  public findLatestToolCallById(conversationId: string, callId: string): { turnId: string; toolCall: import("./types.ts").ToolCallPayload } | null {
+    const rows = this.db
+      .prepare(`SELECT turn_id, payload_json FROM events WHERE conversation_id = ? ORDER BY sequence DESC LIMIT 80`)
+      .all(conversationId) as Array<{ turn_id: string; payload_json: string }>;
+    for (const r of rows) {
+      try {
+        const p = JSON.parse(r.payload_json) as AgentEventPayload;
+        if (p.type === "toolCall" && p.toolCall.callId === callId) {
+          return { turnId: r.turn_id, toolCall: p.toolCall };
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return null;
+  }
+
+  public getEventCount(conversationId: string): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM events WHERE conversation_id = ?`)
+      .get(conversationId) as { cnt?: number } | undefined;
+    return Number(row?.cnt || 0);
   }
 
   public subscribe(conversationId: string, listener: EventListener): () => void {
@@ -323,6 +463,20 @@ export class EventStore {
     set.add(listener);
     return () => {
       set?.delete(listener);
+      if (set && set.size === 0) this.listeners.delete(conversationId);
+    };
+  }
+
+  public subscribeReset(conversationId: string, listener: ResetListener): () => void {
+    let set = this.resetListeners.get(conversationId);
+    if (!set) {
+      set = new Set();
+      this.resetListeners.set(conversationId, set);
+    }
+    set.add(listener);
+    return () => {
+      set?.delete(listener);
+      if (set && set.size === 0) this.resetListeners.delete(conversationId);
     };
   }
 
@@ -347,6 +501,10 @@ export class EventStore {
   }
 
   public close(): void {
+    if (this.workspaceEmitTimer) {
+      clearTimeout(this.workspaceEmitTimer);
+      this.workspaceEmitTimer = null;
+    }
     this.db.close();
   }
 }

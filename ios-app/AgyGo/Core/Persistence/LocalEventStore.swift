@@ -246,6 +246,18 @@ public actor LocalEventStore {
         return result
     }
 
+    public func clearEvents(hostId: String, conversationId: String) {
+        guard let db else { return }
+        let sql = "DELETE FROM events WHERE host_id = ? AND conversation_id = ?;"
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            bindText(stmt, 1, hostId)
+            bindText(stmt, 2, conversationId)
+            sqlite3_step(stmt)
+        }
+        sqlite3_finalize(stmt)
+    }
+
     // MARK: - Offline Outbox Queue
 
     public func enqueueOutbox(_ draft: OutboxDraft, hostId: String) {

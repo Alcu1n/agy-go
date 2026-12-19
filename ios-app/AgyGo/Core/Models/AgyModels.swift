@@ -255,6 +255,28 @@ public struct ConversationItem: Identifiable, Codable, Hashable, Sendable {
     public var createdAtMs: Int64
     public var updatedAtMs: Int64
     public var source: String
+    public var desktopLocked: Bool?
+    public var desktopRelayActive: Bool?
+    public var focusText: String?
+}
+
+public struct WorkspaceSnapshotPayload: Codable, Sendable {
+    public let timestampMs: Int64
+    public let projects: [ProjectItem]
+    public let conversations: [ConversationItem]
+    public let activeDesktopConversationId: String?
+    public let desktopRelayCount: Int?
+}
+
+public enum EventStreamFrame: Sendable {
+    case event(AgentEventEnvelope)
+    case streamReset(reason: String)
+    case heartbeat
+}
+
+public enum WorkspaceStreamFrame: Sendable {
+    case snapshot(WorkspaceSnapshotPayload)
+    case heartbeat
 }
 
 public struct ContextReference: Identifiable, Codable, Hashable, Sendable {
@@ -296,6 +318,47 @@ public struct ToolCallRecord: Identifiable, Codable, Hashable, Sendable {
     public let outputPreview: String
     public let status: String
     public let durationMs: Int64
+    public let exitCode: Int?
+    public let stepIndex: Int?
+
+    public init(
+        callId: String,
+        toolName: String,
+        category: String,
+        summary: String,
+        argumentsJson: String,
+        outputPreview: String,
+        status: String,
+        durationMs: Int64,
+        exitCode: Int? = nil,
+        stepIndex: Int? = nil
+    ) {
+        self.callId = callId
+        self.toolName = toolName
+        self.category = category
+        self.summary = summary
+        self.argumentsJson = argumentsJson
+        self.outputPreview = outputPreview
+        self.status = status
+        self.durationMs = durationMs
+        self.exitCode = exitCode
+        self.stepIndex = stepIndex
+    }
+}
+
+public struct StepChecklistItem: Identifiable, Codable, Hashable, Sendable {
+    public var id: String { title }
+    public let title: String
+    public let status: String
+}
+
+public struct SyncNoticeItem: Identifiable, Codable, Hashable, Sendable {
+    public let id: String
+    public let kind: String
+    public let title: String
+    public let message: String
+    public let pendingPrompt: String?
+    public let conversationId: String?
 }
 
 public struct ApprovalRequestItem: Identifiable, Codable, Hashable, Sendable {
@@ -443,6 +506,8 @@ public enum AgentEventPayload: Codable, Sendable {
     case thinkingDelta(delta: String, completed: Bool)
     case textDelta(delta: String, completed: Bool)
     case toolCall(ToolCallRecord)
+    case stepsUpdated([StepChecklistItem])
+    case syncNotice(kind: String, title: String, message: String, pendingPrompt: String?, conversationId: String?)
     case approvalRequest(ApprovalRequestItem)
     case approvalResolved(approvalId: String, decision: ApprovalDecision, reason: String)
     case questionPrompt(QuestionPromptItem)
@@ -457,6 +522,7 @@ public enum AgentEventPayload: Codable, Sendable {
         case type, clientMsgId, text, references, delta, completed, toolCall, approval
         case approvalId, decision, reason, question, questionId, selectedOptionIds, customText
         case subagent, artifact, projectId, filesChanged, insertions, deletions, state, focus, errorMessage
+        case steps, kind, title, message, pendingPrompt, conversationId
     }
 
     public init(from decoder: Decoder) throws {
@@ -481,6 +547,16 @@ public enum AgentEventPayload: Codable, Sendable {
             )
         case "toolCall":
             self = .toolCall(try c.decode(ToolCallRecord.self, forKey: .toolCall))
+        case "stepsUpdated":
+            self = .stepsUpdated(try c.decodeIfPresent([StepChecklistItem].self, forKey: .steps) ?? [])
+        case "syncNotice":
+            self = .syncNotice(
+                kind: try c.decodeIfPresent(String.self, forKey: .kind) ?? "info",
+                title: try c.decodeIfPresent(String.self, forKey: .title) ?? "",
+                message: try c.decodeIfPresent(String.self, forKey: .message) ?? "",
+                pendingPrompt: try c.decodeIfPresent(String.self, forKey: .pendingPrompt),
+                conversationId: try c.decodeIfPresent(String.self, forKey: .conversationId)
+            )
         case "approvalRequest":
             self = .approvalRequest(try c.decode(ApprovalRequestItem.self, forKey: .approval))
         case "approvalResolved":
@@ -538,6 +614,16 @@ public enum AgentEventPayload: Codable, Sendable {
         case let .toolCall(record):
             try c.encode("toolCall", forKey: .type)
             try c.encode(record, forKey: .toolCall)
+        case let .stepsUpdated(steps):
+            try c.encode("stepsUpdated", forKey: .type)
+            try c.encode(steps, forKey: .steps)
+        case let .syncNotice(kind, title, message, pendingPrompt, conversationId):
+            try c.encode("syncNotice", forKey: .type)
+            try c.encode(kind, forKey: .kind)
+            try c.encode(title, forKey: .title)
+            try c.encode(message, forKey: .message)
+            try c.encodeIfPresent(pendingPrompt, forKey: .pendingPrompt)
+            try c.encodeIfPresent(conversationId, forKey: .conversationId)
         case let .approvalRequest(req):
             try c.encode("approvalRequest", forKey: .type)
             try c.encode(req, forKey: .approval)
@@ -577,6 +663,26 @@ public enum AgentEventPayload: Codable, Sendable {
     }
 }
 
+/// Chronological segment inside an assistant turn — faithfully mirrors Desktop Antigravity's
+/// interleaved timeline (thinking -> tool batch -> prose -> checklist -> tool batch -> final answer).
+public enum AssistantSegment: Identifiable, Equatable, Sendable {
+    case thinking(id: String, turnKey: String, text: String, completed: Bool)
+    case toolGroup(id: String, turnKey: String, tools: [ToolCallRecord])
+    case markdown(id: String, turnKey: String, text: String, completed: Bool)
+    case steps(id: String, items: [StepChecklistItem])
+    case notice(id: String, notice: SyncNoticeItem)
+
+    public var id: String {
+        switch self {
+        case let .thinking(id, _, _, _): return id
+        case let .toolGroup(id, _, _): return id
+        case let .markdown(id, _, _, _): return id
+        case let .steps(id, _): return id
+        case let .notice(id, _): return id
+        }
+    }
+}
+
 /// View-ready aggregated turn representation built incrementally from Append-only Event Logs.
 /// Carries a monotonic `revision` counter so SwiftUI `Equatable` diffs skip unchanged historical turns in O(1).
 public struct ChatTurn: Identifiable, Equatable, Sendable {
@@ -592,6 +698,10 @@ public struct ChatTurn: Identifiable, Equatable, Sendable {
     }
     public private(set) var userLineCount: Int = 1
     public var references: [ContextReference] = [] {
+        didSet { revision &+= 1 }
+    }
+    /// Chronological ordered blocks matching Desktop Antigravity's exact flow.
+    public var segments: [AssistantSegment] = [] {
         didSet { revision &+= 1 }
     }
     public var thinkingText: String = "" {

@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -7,11 +7,14 @@ import type {
   ApprovalDecision,
   ContextReference,
   Conversation,
-  RunState
+  RunState,
+  StepChecklistItem
 } from "./types.ts";
 import type { EventStore } from "./event-store.ts";
 import { classifyRisk } from "./security.ts";
 import type { WorkspaceEngine } from "./workspace-engine.ts";
+
+const TRANSCRIPT_SCHEMA_VERSION = 2;
 
 interface PendingApproval {
   approvalId: string;
@@ -27,23 +30,60 @@ interface PendingQuestion {
   resolve: (selectedIds: string[], customText: string) => void;
 }
 
+interface RelayCommandItem {
+  commandId: string;
+  conversationId: string;
+  text: string;
+  target?: "current" | "new";
+  createdAtMs: number;
+}
+
+interface DesktopRelayEntry {
+  relayId: string;
+  conversationId: string;
+  canSendMessage: boolean;
+  connectedAtMs: number;
+  lastSeenMs: number;
+  relayedCount: number;
+  waiter?: (cmd: RelayCommandItem | null) => void;
+}
+
+interface PendingTranscriptTool {
+  callId: string;
+  turnId: string;
+  toolName: string;
+  summary: string;
+  argumentsJson: string;
+  category: "read" | "edit" | "command" | "search" | "mcp" | "agent";
+  hidden: boolean;
+  startedAtMs: number;
+}
+
 export interface AntigravityAdapterOptions {
   demoMode?: boolean;
   appDataDir?: string;
+  dataDir?: string;
   onPushEvent?: (conversationId: string, title: string, body: string, riskLevel?: string, approvalId?: string) => void;
 }
 
 /**
- * Unified Native Antigravity Runtime Adapter:
- * 1. Seamless In-Place Execution (`agy acp --app-data-dir antigravity --stdio`):
- *    Resumes ANY existing desktop or mobile conversation UUID directly in-place via ACP
- *    `session/resume` + `session/set_model` + `session/prompt` + `session/close` — ZERO duplicate
- *    or forked desktop conversations, full KV-cache reuse, native token-by-token streaming,
- *    multimodal image support, and live `session/request_permission` mobile approvals.
- * 2. Sub-Second Desktop -> Mobile Sync:
- *    Syncs all desktop projects/conversations from `conversation_summaries.db` (plus optional
- *    `ConversationService` overlay), and live-watches open SSE conversations' `transcript.jsonl`
- *    at 450ms intervals so typing on Desktop Antigravity streams into iPhone near-instantly.
+ * Unified Real-Time Antigravity Sync & Execution Adapter (v2):
+ *
+ * Desktop -> Mobile (Sub-50ms Live Alignment):
+ *   1. `fs.watch` on `~/.agy-go-bridge/hook-events.jsonl` receives 0ms lifecycle pushes
+ *      (SessionStart, PreInvocation, PreToolUse, PostToolUse, PostInvocation, Stop) even under sandbox.
+ *   2. `fs.watch` on `~/.gemini/antigravity` & active `transcript.jsonl` files streams full desktop
+ *      chronology: thinking, tool calls paired with real GENERIC outputs/exitCodes/durations,
+ *      `update_focus`, `update_steps` checklists, segmented Markdown, and `ERROR_MESSAGE`.
+ *   3. Auto-watches ALL desktop-locked, running, and mobile-subscribed conversations so opening any
+ *      session on iPhone is instant and live.
+ *
+ * Mobile -> Desktop (Zero-Config 4-Tier Delivery):
+ *   Tier 1: Auto-mounted MCP App live relay (`app.sendMessage()` in-place or `target:"new"`).
+ *   Tier 2: Official `PostInvocation`/`Stop` hook queue (`pending-mobile-prompts.json`) for mid-turn
+ *           in-place injection into running desktop sessions even without an open aux_pane.
+ *   Tier 3: Native `agy acp --app-data-dir antigravity --stdio` in-place resume for cold sessions.
+ *   Tier 4: Graceful `syncNotice` + 1-tap `HandoffConversation` for legacy locked-idle windows.
  */
 export class AntigravityAdapter {
   private readonly store: EventStore;
@@ -51,6 +91,11 @@ export class AntigravityAdapter {
   private readonly demoMode: boolean;
   private readonly appDataDir: string;
   private readonly appDataDirName: string;
+  private readonly bridgeDataDir: string;
+  private readonly relayStateFilePath: string;
+  private readonly hookEventsFilePath: string;
+  private readonly pendingPromptsFilePath: string;
+  private readonly lsEndpointFilePath: string;
   private readonly onPushEvent?: AntigravityAdapterOptions["onPushEvent"];
 
   private readonly pendingApprovals: Map<string, PendingApproval> = new Map();
@@ -59,15 +104,41 @@ export class AntigravityAdapter {
   private readonly activeChildProcs: Map<string, ChildProcess> = new Map();
   private readonly activeAcpHandles: Map<string, { sessionId: string; cancel: () => void }> = new Map();
   private readonly cliSessionMap: Map<string, string> = new Map();
-  private readonly mirroredStepIndices: Map<string, number> = new Map();
-  private readonly transcriptFileCursors: Map<string, { size: number; mtimeMs: number; offset: number; remainder: string }> = new Map();
-  private readonly lastUserTurnIdByConv: Map<string, string> = new Map();
-  private readonly activeDesktopPollers: Map<string, NodeJS.Timeout> = new Map();
+
+  // Real-time transcript & hook watchers
+  private readonly transcriptFileCursors: Map<string, { size: number; mtimeMs: number; offset: number; remainder: string; lastStepIndex: number }> = new Map();
+  private readonly seenTranscriptKeys: Map<string, Set<string>> = new Map();
+  private readonly pendingToolsByConv: Map<string, PendingTranscriptTool[]> = new Map();
+  private readonly transcriptWatchers: Map<string, fs.FSWatcher> = new Map();
+  private readonly transcriptDebounceTimers: Map<string, NodeJS.Timeout> = new Map();
   private readonly liveStreamRefCount: Map<string, number> = new Map();
   private readonly liveStreamTimers: Map<string, NodeJS.Timeout> = new Map();
+  private readonly focusTextByConv: Map<string, string> = new Map();
+  private readonly lastHookActivityByConv: Map<string, number> = new Map();
   private readonly recentMobilePrompts: Map<string, Array<{ text: string; atMs: number }>> = new Map();
+  private readonly recentHookUserMsgs: Map<string, Array<{ text: string; atMs: number }>> = new Map();
   private readonly activeCliRelayConvs: Set<string> = new Set();
+
+  // Desktop MCP App Relays
+  private readonly desktopRelays: Map<string, DesktopRelayEntry> = new Map();
+  private readonly pendingRelayQueues: Map<string, RelayCommandItem[]> = new Map();
+  private readonly pendingNewConvQueue: RelayCommandItem[] = [];
+  private readonly pendingRelayAcks: Map<string, {
+    resolve: (res: { ok: boolean; error?: string; createdConversationId?: string }) => void;
+    timer: NodeJS.Timeout;
+  }> = new Map();
+
+  // Global watchers & timers
   private mirrorTimer: NodeJS.Timeout | null = null;
+  private hookEventsOffset = 0;
+  private hookEventsRemainder = "";
+  private hookEventsWatcher: fs.FSWatcher | null = null;
+  private hookEventsPollTimer: NodeJS.Timeout | null = null;
+  private appDataWatcher: fs.FSWatcher | null = null;
+  private appDataDebounce: NodeJS.Timeout | null = null;
+  private cachedLockedConvs: Array<{ conversationId: string; title: string; projectId: string; updatedAtMs: number }> = [];
+  private cachedLockedAtMs = 0;
+  private resolvedAgyBin: string | null = null;
 
   constructor(store: EventStore, workspace: WorkspaceEngine, opts: AntigravityAdapterOptions = {}) {
     this.store = store;
@@ -75,21 +146,598 @@ export class AntigravityAdapter {
     this.demoMode = Boolean(opts.demoMode);
     this.appDataDir = opts.appDataDir || process.env.ANTIGRAVITY_APP_DATA_DIR || path.join(os.homedir(), ".gemini", "antigravity");
     this.appDataDirName = path.basename(this.appDataDir) || "antigravity";
+    this.bridgeDataDir = opts.dataDir || process.env.AGY_BRIDGE_DATA_DIR || path.join(os.homedir(), ".agy-go-bridge");
+    this.relayStateFilePath = path.join(this.bridgeDataDir, "relay-state.json");
+    this.hookEventsFilePath = path.join(this.bridgeDataDir, "hook-events.jsonl");
+    this.pendingPromptsFilePath = path.join(this.bridgeDataDir, "pending-mobile-prompts.json");
+    this.lsEndpointFilePath = path.join(this.bridgeDataDir, "ls-endpoint.json");
     this.onPushEvent = opts.onPushEvent;
   }
 
+  private resolveAgyBinary(): string {
+    if (this.resolvedAgyBin) return this.resolvedAgyBin;
+    const candidates = [
+      path.join(os.homedir(), ".local", "bin", "agy"),
+      path.join(this.appDataDir, "bin", "agy"),
+      "/opt/homebrew/bin/agy",
+      "/usr/local/bin/agy"
+    ];
+    for (const c of candidates) {
+      try {
+        if (fs.existsSync(c)) {
+          this.resolvedAgyBin = c;
+          return c;
+        }
+      } catch {
+        // continue
+      }
+    }
+    this.resolvedAgyBin = "agy";
+    return "agy";
+  }
+
+  private getDesktopLsCredentials(): { address: string; csrfToken: string } | null {
+    if (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN) {
+      return {
+        address: process.env.ANTIGRAVITY_LS_ADDRESS,
+        csrfToken: process.env.ANTIGRAVITY_CSRF_TOKEN
+      };
+    }
+    if (this.demoMode) return null;
+    try {
+      if (!fs.existsSync(this.lsEndpointFilePath)) return null;
+      const parsed = JSON.parse(fs.readFileSync(this.lsEndpointFilePath, "utf8")) as {
+        address?: string;
+        csrfToken?: string;
+        updatedAtMs?: number;
+      };
+      // Only trust fresh credentials written within the last 12 hours
+      if (parsed.address && parsed.csrfToken && (Date.now() - (parsed.updatedAtMs || 0)) < 12 * 3600 * 1000) {
+        return { address: parsed.address, csrfToken: parsed.csrfToken };
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
   public hasDesktopLS(): boolean {
-    return Boolean(process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN);
+    return this.getDesktopLsCredentials() !== null;
+  }
+
+  public getFocusText(conversationId: string): string {
+    return this.focusTextByConv.get(conversationId) || "";
+  }
+
+  public getActiveDesktopConversationId(): string | null {
+    const locked = this.listDesktopLockedConversations();
+    if (locked.length === 0) return null;
+    // Prefer a currently running locked conversation, else most recently updated
+    const running = locked.find((c) => this.store.getConversation(c.conversationId)?.runState === "RUN_STATE_RUNNING");
+    return (running || locked[0]).conversationId;
+  }
+
+  public decorateConversation(conv: Conversation): Conversation {
+    const lockedIds = new Set(this.listDesktopLockedConversations().map((c) => c.conversationId));
+    return {
+      ...conv,
+      desktopLocked: lockedIds.has(conv.id),
+      desktopRelayActive: this.hasActiveDesktopRelay(conv.id),
+      focusText: this.focusTextByConv.get(conv.id) || undefined
+    };
+  }
+
+  private persistRelayStateSnapshot(): void {
+    if (this.demoMode) return;
+    try {
+      fs.mkdirSync(this.bridgeDataDir, { recursive: true, mode: 0o700 });
+      const locked = this.listDesktopLockedConversations(true).map((c) => c.conversationId);
+      const activeRelays = this.listActiveDesktopRelays().map((r) => r.conversationId);
+      const tmp = `${this.relayStateFilePath}.tmp`;
+      fs.writeFileSync(
+        tmp,
+        JSON.stringify({
+          updatedAtMs: Date.now(),
+          pid: process.pid,
+          desktopLockedIds: locked,
+          activeRelayConvIds: activeRelays
+        }),
+        { mode: 0o600 }
+      );
+      fs.renameSync(tmp, this.relayStateFilePath);
+    } catch {
+      // ignore
+    }
+  }
+
+  /**
+   * Detects which Desktop Antigravity conversations are currently loaded in Desktop's in-memory
+   * Language Server by checking open file descriptors on `~/.gemini/antigravity/presence/*.lock`.
+   */
+  public listDesktopLockedConversations(forceRefresh = false): Array<{
+    conversationId: string;
+    title: string;
+    projectId: string;
+    updatedAtMs: number;
+  }> {
+    if (this.demoMode) return [];
+    const now = Date.now();
+    if (!forceRefresh && (now - this.cachedLockedAtMs) < 900) {
+      return this.cachedLockedConvs;
+    }
+    if (process.platform !== "darwin" && process.platform !== "linux") return [];
+    const presenceDir = path.join(this.appDataDir, "presence");
+    if (!fs.existsSync(presenceDir)) {
+      this.cachedLockedConvs = [];
+      this.cachedLockedAtMs = now;
+      return [];
+    }
+    let lockFiles: string[] = [];
+    try {
+      lockFiles = fs.readdirSync(presenceDir)
+        .filter((f) => f.endsWith(".lock"))
+        .map((f) => path.join(presenceDir, f));
+    } catch {
+      return this.cachedLockedConvs;
+    }
+    if (lockFiles.length === 0) {
+      this.cachedLockedConvs = [];
+      this.cachedLockedAtMs = now;
+      return [];
+    }
+
+    let out = "";
+    try {
+      out = execFileSync("lsof", ["-F", "cn", "--", ...lockFiles], {
+        encoding: "utf8",
+        timeout: 1500,
+        stdio: ["ignore", "pipe", "ignore"]
+      });
+    } catch (err) {
+      if (err && typeof err === "object" && "stdout" in err) {
+        out = String((err as { stdout?: unknown }).stdout || "");
+      } else {
+        return this.cachedLockedConvs;
+      }
+    }
+
+    const lockedIds = new Set<string>();
+    let currentCmd = "";
+    for (const line of out.split("\n")) {
+      if (line.startsWith("c")) {
+        currentCmd = line.slice(1).toLowerCase();
+      } else if (line.startsWith("n") && currentCmd.includes("language")) {
+        const filePath = line.slice(1).trim();
+        const base = path.basename(filePath);
+        if (base.endsWith(".lock")) {
+          lockedIds.add(base.slice(0, -5));
+        }
+      }
+    }
+
+    const result: Array<{ conversationId: string; title: string; projectId: string; updatedAtMs: number }> = [];
+    for (const cid of lockedIds) {
+      const conv = this.store.getConversation(cid);
+      result.push({
+        conversationId: cid,
+        title: conv?.title || "桌面会话",
+        projectId: conv?.projectId || "",
+        updatedAtMs: conv?.updatedAtMs || 0
+      });
+    }
+    result.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+    this.cachedLockedConvs = result;
+    this.cachedLockedAtMs = now;
+    return result;
+  }
+
+  public isLockedByDesktopLS(conversationId: string): boolean {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(conversationId)) {
+      return false;
+    }
+    return this.listDesktopLockedConversations(true).some((c) => c.conversationId === conversationId);
+  }
+
+  public hasActiveDesktopRelay(conversationId: string): boolean {
+    const now = Date.now();
+    for (const relay of this.desktopRelays.values()) {
+      if (relay.conversationId === conversationId && relay.canSendMessage && (now - relay.lastSeenMs) < 25_000) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public hasAnyActiveDesktopRelay(): boolean {
+    const now = Date.now();
+    for (const relay of this.desktopRelays.values()) {
+      if (relay.canSendMessage && (now - relay.lastSeenMs) < 25_000) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public listActiveDesktopRelays(): Array<{
+    relayId: string;
+    conversationId: string;
+    title: string;
+    connectedAtMs: number;
+    lastSeenMs: number;
+    relayedCount: number;
+  }> {
+    const now = Date.now();
+    const list: Array<{
+      relayId: string;
+      conversationId: string;
+      title: string;
+      connectedAtMs: number;
+      lastSeenMs: number;
+      relayedCount: number;
+    }> = [];
+    for (const [id, relay] of this.desktopRelays.entries()) {
+      if (now - relay.lastSeenMs > 30_000) {
+        this.desktopRelays.delete(id);
+        continue;
+      }
+      const conv = this.store.getConversation(relay.conversationId);
+      list.push({
+        relayId: relay.relayId,
+        conversationId: relay.conversationId,
+        title: conv?.title || "桌面会话",
+        connectedAtMs: relay.connectedAtMs,
+        lastSeenMs: relay.lastSeenMs,
+        relayedCount: relay.relayedCount
+      });
+    }
+    return list;
+  }
+
+  public async pullDesktopRelayCommand(params: {
+    relayId: string;
+    conversationId: string;
+    canSendMessage: boolean;
+  }): Promise<RelayCommandItem | null> {
+    const now = Date.now();
+    const existing = this.desktopRelays.get(params.relayId);
+    const prevConvId = existing?.conversationId;
+    if (existing?.waiter) {
+      existing.waiter(null);
+      existing.waiter = undefined;
+    }
+    const relay: DesktopRelayEntry = {
+      relayId: params.relayId,
+      conversationId: params.conversationId,
+      canSendMessage: params.canSendMessage,
+      connectedAtMs: existing?.connectedAtMs || now,
+      lastSeenMs: now,
+      relayedCount: existing?.relayedCount || 0,
+      waiter: undefined
+    };
+    this.desktopRelays.set(params.relayId, relay);
+    if (!existing || prevConvId !== params.conversationId) {
+      this.store.notifyWorkspaceChanged();
+    }
+    if (params.conversationId) {
+      this.ensureTranscriptWatcher(params.conversationId);
+    }
+    this.persistRelayStateSnapshot();
+
+    if (params.canSendMessage) {
+      // Priority 1: in-place prompt queued specifically for this conversation
+      if (params.conversationId) {
+        const queue = this.pendingRelayQueues.get(params.conversationId);
+        if (queue && queue.length > 0) {
+          const next = queue.shift()!;
+          relay.relayedCount++;
+          return next;
+        }
+      }
+      // Priority 2: new desktop conversation launch request (`target: "new"`)
+      if (this.pendingNewConvQueue.length > 0) {
+        const next = this.pendingNewConvQueue.shift()!;
+        relay.relayedCount++;
+        return next;
+      }
+    }
+
+    return await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (relay.waiter) relay.waiter = undefined;
+        resolve(null);
+      }, 10_000);
+      relay.waiter = (cmd) => {
+        clearTimeout(timer);
+        relay.waiter = undefined;
+        if (cmd) relay.relayedCount++;
+        resolve(cmd);
+      };
+    });
+  }
+
+  public ackDesktopRelayCommand(params: {
+    commandId: string;
+    ok: boolean;
+    error?: string;
+    createdConversationId?: string;
+  }): boolean {
+    const pending = this.pendingRelayAcks.get(params.commandId);
+    if (!pending) return false;
+    clearTimeout(pending.timer);
+    this.pendingRelayAcks.delete(params.commandId);
+    pending.resolve({
+      ok: params.ok,
+      error: params.error,
+      createdConversationId: params.createdConversationId
+    });
+    return true;
+  }
+
+  private enqueueHookMobilePrompt(conversationId: string, commandId: string, text: string): void {
+    try {
+      fs.mkdirSync(this.bridgeDataDir, { recursive: true, mode: 0o700 });
+      let data: Record<string, Array<{ commandId: string; text: string; createdAtMs: number }>> = {};
+      if (fs.existsSync(this.pendingPromptsFilePath)) {
+        try {
+          data = JSON.parse(fs.readFileSync(this.pendingPromptsFilePath, "utf8")) || {};
+        } catch {
+          data = {};
+        }
+      }
+      const list = Array.isArray(data[conversationId]) ? data[conversationId] : [];
+      list.push({ commandId, text, createdAtMs: Date.now() });
+      data[conversationId] = list;
+      const tmp = `${this.pendingPromptsFilePath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
+      fs.renameSync(tmp, this.pendingPromptsFilePath);
+    } catch {
+      // ignore
+    }
+  }
+
+  private removeHookMobilePrompt(conversationId: string, commandId: string): void {
+    try {
+      if (!fs.existsSync(this.pendingPromptsFilePath)) return;
+      const data = JSON.parse(fs.readFileSync(this.pendingPromptsFilePath, "utf8")) as Record<
+        string,
+        Array<{ commandId: string; text: string; createdAtMs: number }>
+      >;
+      const list = Array.isArray(data[conversationId]) ? data[conversationId] : [];
+      const next = list.filter((x) => x.commandId !== commandId);
+      if (next.length > 0) data[conversationId] = next;
+      else delete data[conversationId];
+      const tmp = `${this.pendingPromptsFilePath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
+      fs.renameSync(tmp, this.pendingPromptsFilePath);
+    } catch {
+      // ignore
+    }
+  }
+
+  private async dispatchNewConversationViaAnyRelay(text: string): Promise<string | null> {
+    if (!this.hasAnyActiveDesktopRelay()) return null;
+    const commandId = `newconv_${crypto.randomBytes(6).toString("hex")}`;
+    const cmd: RelayCommandItem = {
+      commandId,
+      conversationId: "",
+      text,
+      target: "new",
+      createdAtMs: Date.now()
+    };
+
+    const ackPromise = new Promise<{ ok: boolean; error?: string; createdConversationId?: string }>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingRelayAcks.delete(commandId);
+        resolve({ ok: false, error: "timeout" });
+      }, 9_000);
+      this.pendingRelayAcks.set(commandId, { resolve, timer });
+    });
+
+    let delivered = false;
+    const now = Date.now();
+    for (const relay of this.desktopRelays.values()) {
+      if (relay.canSendMessage && (now - relay.lastSeenMs) < 25_000 && relay.waiter) {
+        relay.waiter(cmd);
+        delivered = true;
+        break;
+      }
+    }
+    if (!delivered) {
+      this.pendingNewConvQueue.push(cmd);
+    }
+
+    const ack = await ackPromise;
+    if (ack.ok && ack.createdConversationId) {
+      return ack.createdConversationId;
+    }
+    return null;
+  }
+
+  private async dispatchViaDesktopMcpRelay(
+    conv: Conversation,
+    turnId: string,
+    text: string,
+    references: ContextReference[]
+  ): Promise<void> {
+    const refPrefix = references.length > 0
+      ? `参考上下文：\n${references.map((r) => `- ${r.displayLabel} (${r.value})`).join("\n")}\n\n`
+      : "";
+    const fullText = `${refPrefix}${text}`;
+    const commandId = `rcmd_${crypto.randomBytes(6).toString("hex")}`;
+    const cmd: RelayCommandItem = {
+      commandId,
+      conversationId: conv.id,
+      text: fullText,
+      target: "current",
+      createdAtMs: Date.now()
+    };
+
+    const ackPromise = new Promise<{ ok: boolean; error?: string }>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingRelayAcks.delete(commandId);
+        resolve({ ok: false, error: "桌面端同步通道响应超时，正在回退检测状态" });
+      }, 9_000);
+      this.pendingRelayAcks.set(commandId, { resolve, timer });
+    });
+
+    let deliveredImmediately = false;
+    const now = Date.now();
+    for (const relay of this.desktopRelays.values()) {
+      if (relay.conversationId === conv.id && relay.canSendMessage && (now - relay.lastSeenMs) < 25_000 && relay.waiter) {
+        relay.waiter(cmd);
+        deliveredImmediately = true;
+        break;
+      }
+    }
+    if (!deliveredImmediately) {
+      const queue = this.pendingRelayQueues.get(conv.id) || [];
+      queue.push(cmd);
+      this.pendingRelayQueues.set(conv.id, queue);
+    }
+
+    this.ensureTranscriptWatcher(conv.id);
+
+    const ack = await ackPromise;
+    this.activeAbortControllers.delete(conv.id);
+
+    if (!ack.ok) {
+      this.store.appendEvent(conv.id, turnId, {
+        type: "syncNotice",
+        kind: "desktop_locked_needs_handoff",
+        title: "桌面接力通道暂未响应",
+        message: ack.error || "可一键创建同项目接力会话继续执行，或在桌面端该窗口继续对话。",
+        pendingPrompt: text,
+        conversationId: conv.id
+      });
+      this.store.appendEvent(conv.id, turnId, {
+        type: "runStateChanged",
+        state: "RUN_STATE_IDLE",
+        focus: "等待同步恢复"
+      });
+      return;
+    }
+
+    this.focusTextByConv.set(conv.id, "桌面端 Antigravity 实时执行中...");
+    this.store.appendEvent(conv.id, turnId, {
+      type: "runStateChanged",
+      state: "RUN_STATE_RUNNING",
+      focus: "桌面端 Antigravity 实时执行中..."
+    });
+  }
+
+  /**
+   * Tier 2: Injects a mobile prompt into an actively RUNNING desktop conversation via official
+   * `PostInvocation` / `Stop` hook queue (`pending-mobile-prompts.json`) — zero clicks, zero aux_pane required!
+   */
+  private async dispatchViaRunningHookQueue(
+    conv: Conversation,
+    turnId: string,
+    text: string,
+    references: ContextReference[]
+  ): Promise<void> {
+    const refPrefix = references.length > 0
+      ? `参考上下文：\n${references.map((r) => `- ${r.displayLabel} (${r.value})`).join("\n")}\n\n`
+      : "";
+    const fullText = `${refPrefix}${text}`;
+    const commandId = `hcmd_${crypto.randomBytes(6).toString("hex")}`;
+
+    this.enqueueHookMobilePrompt(conv.id, commandId, fullText);
+    this.ensureTranscriptWatcher(conv.id);
+
+    this.focusTextByConv.set(conv.id, "已排入桌面当前轮，等待当前步骤结束自动接续...");
+    this.store.appendEvent(conv.id, turnId, {
+      type: "runStateChanged",
+      state: "RUN_STATE_RUNNING",
+      focus: "已排入桌面当前轮，正在接续执行..."
+    });
+
+    const ack = await new Promise<{ ok: boolean }>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingRelayAcks.delete(commandId);
+        resolve({ ok: false });
+      }, 25_000);
+      this.pendingRelayAcks.set(commandId, {
+        resolve: (res) => resolve({ ok: res.ok }),
+        timer
+      });
+    });
+
+    this.activeAbortControllers.delete(conv.id);
+    if (!ack.ok) {
+      this.removeHookMobilePrompt(conv.id, commandId);
+      // If a relay mounted in the meantime, hand off to Tier 1 immediately!
+      if (this.hasActiveDesktopRelay(conv.id)) {
+        await this.dispatchViaDesktopMcpRelay(conv, turnId, text, references);
+        return;
+      }
+      this.store.appendEvent(conv.id, turnId, {
+        type: "syncNotice",
+        kind: "desktop_locked_needs_handoff",
+        title: "桌面会话暂未接续此消息",
+        message: "你可以一键无缝接力到同项目同步新会话立即执行，或在桌面端继续对话。",
+        pendingPrompt: text,
+        conversationId: conv.id
+      });
+      this.store.appendEvent(conv.id, turnId, {
+        type: "runStateChanged",
+        state: "RUN_STATE_IDLE",
+        focus: "等待接力"
+      });
+    }
+  }
+
+  /**
+   * 1-tap Handoff for legacy locked-idle desktop conversations that have not mounted a live relay yet:
+   * creates a brand-new desktop-synced conversation in the same project carrying recent context summary
+   * and immediately dispatches the pending prompt so mobile users are NEVER dead-ended.
+   */
+  public async handoffLockedConversation(params: {
+    sourceConversationId: string;
+    pendingPrompt: string;
+    model?: string;
+    effort?: string;
+  }): Promise<{ conversation: Conversation }> {
+    const src = this.store.getConversation(params.sourceConversationId);
+    const projectId = src?.projectId || this.store.listProjects()[0]?.id || "outside-of-project";
+    const model = params.model || src?.model || this.store.getHostSettings().defaultModel;
+    const effort = params.effort || src?.effort || this.store.getHostSettings().defaultEffort;
+
+    // Build compact context carry-over from last 4 turns of source conversation
+    const recentEvents = this.store.getEventsAfter(params.sourceConversationId, 0, 0);
+    const snippets: string[] = [];
+    for (const e of recentEvents.slice(-40)) {
+      if (e.payload.type === "userMessage" && e.payload.text.trim()) {
+        snippets.push(`用户：${e.payload.text.trim().slice(0, 200)}`);
+      } else if (e.payload.type === "textDelta" && e.payload.delta.trim()) {
+        snippets.push(`助手：${e.payload.delta.trim().slice(0, 260)}`);
+      }
+    }
+    const recentContext = snippets.slice(-6).join("\n");
+    const handoffPrompt = recentContext
+      ? `[接力自桌面会话「${src?.title || params.sourceConversationId.slice(0, 8)}」]\n最近上下文摘要：\n${recentContext}\n\n当前新指令：\n${params.pendingPrompt}`
+      : params.pendingPrompt;
+
+    const baseTitle = src?.title ? `↳ ${src.title}`.slice(0, 36) : params.pendingPrompt.slice(0, 34);
+    const created = await this.createDesktopSyncedConversation({
+      projectId,
+      title: baseTitle,
+      model,
+      effort,
+      initialPrompt: handoffPrompt
+    });
+    return { conversation: created };
   }
 
   public registerLiveStream(conversationId: string): void {
     const nextCount = (this.liveStreamRefCount.get(conversationId) || 0) + 1;
     this.liveStreamRefCount.set(conversationId, nextCount);
+    this.ensureTranscriptWatcher(conversationId);
     if (!this.liveStreamTimers.has(conversationId)) {
+      // Safety fallback poll alongside fs.watch in case macOS FSEvents coalesces rapid writes
       const timer = setInterval(() => {
         if (this.activeCliRelayConvs.has(conversationId)) return;
         this.syncTranscriptForConversation(conversationId);
-      }, 450);
+      }, 500);
       this.liveStreamTimers.set(conversationId, timer);
     }
   }
@@ -103,12 +751,307 @@ export class AntigravityAdapter {
         clearInterval(timer);
         this.liveStreamTimers.delete(conversationId);
       }
+      // Keep fs.watch active if Desktop still holds a lock on this conversation
+      if (!this.isLockedByDesktopLS(conversationId)) {
+        this.stopTranscriptWatcher(conversationId);
+      }
     } else {
       this.liveStreamRefCount.set(conversationId, nextCount);
     }
   }
 
+  private ensureTranscriptWatcher(conversationId: string): void {
+    if (this.demoMode || this.transcriptWatchers.has(conversationId)) return;
+    const logsDir = path.join(this.appDataDir, "brain", conversationId, ".system_generated", "logs");
+    if (!fs.existsSync(logsDir)) return;
+    try {
+      const watcher = fs.watch(logsDir, (_eventType, filename) => {
+        if (filename && filename !== "transcript.jsonl") return;
+        if (this.activeCliRelayConvs.has(conversationId)) return;
+        if (this.transcriptDebounceTimers.has(conversationId)) return;
+        const t = setTimeout(() => {
+          this.transcriptDebounceTimers.delete(conversationId);
+          this.syncTranscriptForConversation(conversationId);
+        }, 35);
+        this.transcriptDebounceTimers.set(conversationId, t);
+      });
+      watcher.on("error", () => {
+        this.stopTranscriptWatcher(conversationId);
+      });
+      this.transcriptWatchers.set(conversationId, watcher);
+    } catch {
+      // Directory may not exist yet; periodic mirror will retry
+    }
+  }
+
+  private stopTranscriptWatcher(conversationId: string): void {
+    const w = this.transcriptWatchers.get(conversationId);
+    if (w) {
+      try { w.close(); } catch { /* ignore */ }
+      this.transcriptWatchers.delete(conversationId);
+    }
+    const t = this.transcriptDebounceTimers.get(conversationId);
+    if (t) {
+      clearTimeout(t);
+      this.transcriptDebounceTimers.delete(conversationId);
+    }
+  }
+
+  private startHookEventsWatcher(): void {
+    if (this.demoMode) return;
+    try {
+      fs.mkdirSync(this.bridgeDataDir, { recursive: true, mode: 0o700 });
+      if (!fs.existsSync(this.hookEventsFilePath)) {
+        fs.writeFileSync(this.hookEventsFilePath, "", { mode: 0o600 });
+      }
+      // Start tailing from current EOF so stale pre-boot hook entries aren't replayed
+      const stat = fs.statSync(this.hookEventsFilePath);
+      this.hookEventsOffset = stat.size;
+
+      this.hookEventsWatcher = fs.watch(this.bridgeDataDir, (_evt, filename) => {
+        if (!filename || filename === path.basename(this.hookEventsFilePath)) {
+          this.drainHookEventsFile();
+        }
+      });
+      this.hookEventsWatcher.on("error", () => {
+        // Fallback poll continues
+      });
+    } catch {
+      // ignore
+    }
+
+    this.hookEventsPollTimer = setInterval(() => {
+      this.drainHookEventsFile();
+    }, 350);
+  }
+
+  private drainHookEventsFile(): void {
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(this.hookEventsFilePath);
+    } catch {
+      return;
+    }
+    if (stat.size < this.hookEventsOffset) {
+      this.hookEventsOffset = 0;
+      this.hookEventsRemainder = "";
+    }
+    if (stat.size === this.hookEventsOffset) return;
+
+    const delta = stat.size - this.hookEventsOffset;
+    if (delta <= 0) return;
+
+    let chunk = "";
+    try {
+      const fd = fs.openSync(this.hookEventsFilePath, "r");
+      try {
+        const buf = Buffer.allocUnsafe(delta);
+        const bytesRead = fs.readSync(fd, buf, 0, delta, this.hookEventsOffset);
+        this.hookEventsOffset += bytesRead;
+        chunk = this.hookEventsRemainder + buf.subarray(0, bytesRead).toString("utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      return;
+    }
+
+    const endsWithNl = chunk.endsWith("\n");
+    const lines = chunk.split("\n");
+    this.hookEventsRemainder = endsWithNl ? "" : (lines.pop() || "");
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("{")) continue;
+      try {
+        const evt = JSON.parse(trimmed) as Record<string, unknown>;
+        this.processHookEvent(evt);
+      } catch {
+        // ignore malformed line
+      }
+    }
+  }
+
+  private processHookEvent(evt: Record<string, unknown>): void {
+    const eventType = String(evt.event || "");
+    const convId = String(evt.conversationId || "").trim();
+    if (!convId) return;
+
+    const now = Date.now();
+    this.lastHookActivityByConv.set(convId, now);
+    this.ensureTranscriptWatcher(convId);
+
+    // Make sure conversation exists in store immediately
+    if (!this.store.getConversation(convId)) {
+      this.syncDesktopState().catch(() => {});
+    }
+
+    if (eventType === "SessionStart") {
+      this.syncDesktopState().catch(() => {});
+      this.store.notifyWorkspaceChanged();
+      return;
+    }
+
+    if (eventType === "PreInvocation") {
+      const invNum = Number(evt.invocationNum || 0);
+      const userInput = extractUserRequestText(String(evt.lastUserInput || ""));
+      if (invNum === 0 && userInput) {
+        if (!this.consumeRecentMobilePrompt(convId, userInput) && !this.hasRecentHookUserMsg(convId, userInput)) {
+          this.recordRecentHookUserMsg(convId, userInput);
+          this.store.appendEvent(convId, `hook_user_${now}`, {
+            type: "userMessage",
+            clientMsgId: `desktop_hook_${convId}_${now}`,
+            text: userInput,
+            references: []
+          });
+        }
+        const focus = "桌面端正在思考...";
+        this.focusTextByConv.set(convId, focus);
+        this.store.appendEvent(convId, `hook_inv_${now}`, {
+          type: "runStateChanged",
+          state: "RUN_STATE_RUNNING",
+          focus
+        });
+      }
+      this.syncTranscriptForConversation(convId);
+      return;
+    }
+
+    if (eventType === "PreToolUse") {
+      const tc = evt.toolCall as { id?: string; name?: string; args?: Record<string, unknown> } | undefined;
+      const stepIdx = typeof evt.stepIdx === "number" ? evt.stepIdx : -1;
+      if (!tc || !tc.name) return;
+      const toolName = String(tc.name);
+      const args = tc.args || {};
+
+      if (toolName === "update_focus") {
+        const focus = cleanArgString(args.focus);
+        if (focus) {
+          this.focusTextByConv.set(convId, focus);
+          this.store.appendEvent(convId, `focus_${stepIdx}_${now}`, {
+            type: "runStateChanged",
+            state: "RUN_STATE_RUNNING",
+            focus
+          });
+        }
+        return;
+      }
+
+      if (toolName === "update_steps") {
+        const parsedSteps = parseUpdateStepsArgs(args);
+        if (parsedSteps.length > 0) {
+          this.store.appendEvent(convId, `steps_${stepIdx >= 0 ? stepIdx : now}`, {
+            type: "stepsUpdated",
+            steps: parsedSteps
+          });
+        }
+        return;
+      }
+
+      if (isInternalHiddenTool(toolName, args)) return;
+
+      const summary = summarizeToolArgs(toolName, args);
+      const focus = `执行 ${toolName}: ${summary.slice(0, 48)}`;
+      this.focusTextByConv.set(convId, focus);
+      this.store.appendEvent(convId, `hook_focus_${stepIdx}_${now}`, {
+        type: "runStateChanged",
+        state: "RUN_STATE_RUNNING",
+        focus
+      });
+      if (stepIdx >= 0) {
+        this.store.appendEvent(convId, `step_${Math.max(0, stepIdx - 1)}`, {
+          type: "toolCall",
+          toolCall: {
+            callId: `step_tool_${stepIdx}`,
+            toolName,
+            category: inferToolCategory(toolName),
+            summary,
+            argumentsJson: sanitizeToolArgsJson(args),
+            outputPreview: "",
+            status: "running",
+            durationMs: 0,
+            stepIndex: stepIdx
+          }
+        });
+      }
+      return;
+    }
+
+    if (eventType === "PostToolUse") {
+      // Immediately pull transcript to populate full tool output, exit code & duration
+      setTimeout(() => {
+        if (!this.activeCliRelayConvs.has(convId)) {
+          this.syncTranscriptForConversation(convId);
+        }
+      }, 40);
+      return;
+    }
+
+    if (eventType === "PostInvocation") {
+      setTimeout(() => {
+        if (!this.activeCliRelayConvs.has(convId)) {
+          this.syncTranscriptForConversation(convId);
+        }
+      }, 40);
+      return;
+    }
+
+    if (eventType === "mobile_prompt_injected") {
+      const commandId = String(evt.commandId || "");
+      if (commandId) {
+        this.ackDesktopRelayCommand({ commandId, ok: true });
+      }
+      this.focusTextByConv.set(convId, "桌面端已接续处理手机消息...");
+      this.store.appendEvent(convId, `hook_inject_${now}`, {
+        type: "runStateChanged",
+        state: "RUN_STATE_RUNNING",
+        focus: "桌面端已接续处理手机消息..."
+      });
+      return;
+    }
+
+    if (eventType === "Stop") {
+      const errMsg = String(evt.error || "").trim();
+      const termReason = String(evt.terminationReason || "");
+      setTimeout(() => {
+        if (!this.activeCliRelayConvs.has(convId)) {
+          this.syncTranscriptForConversation(convId);
+        }
+        const nextState: RunState = termReason === "ERROR" && errMsg ? "RUN_STATE_ERROR" : "RUN_STATE_IDLE";
+        const focus = nextState === "RUN_STATE_ERROR" ? "执行出错" : "就绪";
+        this.focusTextByConv.set(convId, focus);
+        this.store.appendEvent(convId, `hook_stop_${Date.now()}`, {
+          type: "runStateChanged",
+          state: nextState,
+          focus,
+          errorMessage: nextState === "RUN_STATE_ERROR" ? errMsg : undefined
+        });
+      }, 120);
+    }
+  }
+
+  private startAppDataWatcher(): void {
+    if (this.demoMode || !fs.existsSync(this.appDataDir)) return;
+    try {
+      this.appDataWatcher = fs.watch(this.appDataDir, (_event, filename) => {
+        if (filename && !filename.startsWith("conversation_summaries") && filename !== "presence") return;
+        if (this.appDataDebounce) return;
+        this.appDataDebounce = setTimeout(() => {
+          this.appDataDebounce = null;
+          this.syncDesktopState().catch(() => {});
+        }, 180);
+      });
+      this.appDataWatcher.on("error", () => {
+        // Periodic timer still runs
+      });
+    } catch {
+      // ignore
+    }
+  }
+
   public startDesktopMirror(): void {
+    this.startHookEventsWatcher();
+    this.startAppDataWatcher();
     this.syncDesktopState().catch(() => {});
     this.mirrorTimer = setInterval(() => {
       this.syncDesktopState().catch(() => {});
@@ -117,27 +1060,27 @@ export class AntigravityAdapter {
 
   public stop(): void {
     if (this.mirrorTimer) clearInterval(this.mirrorTimer);
-    for (const timer of this.activeDesktopPollers.values()) clearInterval(timer);
-    this.activeDesktopPollers.clear();
+    if (this.hookEventsPollTimer) clearInterval(this.hookEventsPollTimer);
+    if (this.appDataDebounce) clearTimeout(this.appDataDebounce);
+    try { this.hookEventsWatcher?.close(); } catch { /* ignore */ }
+    try { this.appDataWatcher?.close(); } catch { /* ignore */ }
+    for (const w of this.transcriptWatchers.values()) {
+      try { w.close(); } catch { /* ignore */ }
+    }
+    this.transcriptWatchers.clear();
+    for (const t of this.transcriptDebounceTimers.values()) clearTimeout(t);
+    this.transcriptDebounceTimers.clear();
     for (const timer of this.liveStreamTimers.values()) clearInterval(timer);
     this.liveStreamTimers.clear();
     this.liveStreamRefCount.clear();
     for (const handle of this.activeAcpHandles.values()) {
-      try {
-        handle.cancel();
-      } catch {
-        // ignore
-      }
+      try { handle.cancel(); } catch { /* ignore */ }
     }
     this.activeAcpHandles.clear();
     for (const abort of this.activeAbortControllers.values()) abort.abort();
     this.activeAbortControllers.clear();
     for (const proc of this.activeChildProcs.values()) {
-      try {
-        proc.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
+      try { proc.kill("SIGTERM"); } catch { /* ignore */ }
     }
     this.activeChildProcs.clear();
     this.pendingApprovals.clear();
@@ -145,8 +1088,12 @@ export class AntigravityAdapter {
   }
 
   public async syncDesktopState(): Promise<void> {
+    if (this.demoMode) return;
+
     // 1. Sync all real desktop project folders + conversations from conversation_summaries.db
     const dbRows = this.workspace.syncDesktopProjectsFromDb();
+    const activeWatchCandidates = new Set<string>();
+
     for (const row of dbRows) {
       const existing = this.store.getConversation(row.conversationId);
       const isLocallyStreaming = this.activeCliRelayConvs.has(row.conversationId);
@@ -180,31 +1127,38 @@ export class AntigravityAdapter {
       };
       this.store.upsertConversation(conv);
 
+      if (runState === "RUN_STATE_RUNNING") {
+        activeWatchCandidates.add(row.conversationId);
+      }
+
       if (!isLocallyStreaming && prevState && prevState !== runState &&
-          (this.mirroredStepIndices.has(row.conversationId) || this.liveStreamRefCount.has(row.conversationId))) {
+          (this.transcriptFileCursors.has(row.conversationId) || this.liveStreamRefCount.has(row.conversationId))) {
         this.syncTranscriptForConversation(row.conversationId);
+        const focus = runState === "RUN_STATE_RUNNING"
+          ? (this.focusTextByConv.get(row.conversationId) || "桌面端正在执行...")
+          : "就绪";
+        this.focusTextByConv.set(row.conversationId, focus);
         this.store.appendEvent(row.conversationId, `desktop_state_${Date.now()}`, {
           type: "runStateChanged",
           state: runState,
-          focus: runState === "RUN_STATE_RUNNING" ? "桌面端正在执行..." : "就绪"
+          focus
         });
       }
     }
 
-    // 2. Overlay live state (title/pinned/starred/runState) from running Language Server ConversationService
-    const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
-    const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
-    if (lsAddr && csrf) {
+    // 2. Overlay live state (title/pinned/starred/archived/runState) from running ConversationService if available
+    const lsCreds = this.getDesktopLsCredentials();
+    if (lsCreds) {
       try {
-        const res = await fetch(`http://${lsAddr}/product.v1.ConversationService/ListConversations`, {
+        const res = await fetch(`http://${lsCreds.address}/product.v1.ConversationService/ListConversations`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
             "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": csrf
+            "x-antigravity-csrf-token": lsCreds.csrfToken
           },
           body: JSON.stringify({ pageSize: 100, includeArchived: true }),
-          signal: AbortSignal.timeout(2000)
+          signal: AbortSignal.timeout(1800)
         });
         if (res.ok) {
           const data = (await res.json()) as {
@@ -246,7 +1200,11 @@ export class AntigravityAdapter {
               source: "desktop_mirror"
             };
             this.store.upsertConversation(conv);
-            if (prevState && prevState !== nextState && this.mirroredStepIndices.has(item.id)) {
+            if (nextState === "RUN_STATE_RUNNING") {
+              activeWatchCandidates.add(item.id);
+            }
+            if (prevState && prevState !== nextState && this.transcriptFileCursors.has(item.id)) {
+              this.syncTranscriptForConversation(item.id);
               this.store.appendEvent(item.id, `ls_state_${Date.now()}`, {
                 type: "runStateChanged",
                 state: nextState,
@@ -260,19 +1218,38 @@ export class AntigravityAdapter {
       }
     }
 
-    // 3. Incrementally poll transcripts for any already-opened mirrored conversation (skip those actively running CLI relay)
-    for (const convId of this.mirroredStepIndices.keys()) {
+    // 3. Proactively sync & fs.watch EVERY desktop-locked, running, or mobile-viewed conversation!
+    //    (Fixes the critical bug where newly created desktop sessions had 0 events until manually opened.)
+    const lockedConvs = this.listDesktopLockedConversations(true);
+    for (const l of lockedConvs) {
+      activeWatchCandidates.add(l.conversationId);
+    }
+    for (const cid of this.liveStreamRefCount.keys()) {
+      activeWatchCandidates.add(cid);
+    }
+    for (const cid of this.transcriptFileCursors.keys()) {
+      activeWatchCandidates.add(cid);
+    }
+
+    for (const convId of activeWatchCandidates) {
       if (this.activeCliRelayConvs.has(convId)) continue;
+      this.ensureTranscriptWatcher(convId);
       this.syncTranscriptForConversation(convId);
     }
+
+    // 4. Refresh local relay-state snapshot so Antigravity hooks check status in <2ms
+    this.persistRelayStateSnapshot();
   }
 
   /**
-   * Loads and incrementally syncs a desktop conversation's real `transcript.jsonl`
-   * (`USER_INPUT`, `PLANNER_RESPONSE` with `thinking`/`tool_calls`/`content`, `ERROR_MESSAGE`).
+   * High-fidelity v2 Desktop Transcript Synchronizer:
+   * - Preserves chronological segments (`step_${stepIdx}` per PLANNER_RESPONSE).
+   * - Pairs `PLANNER_RESPONSE.tool_calls` with following `GENERIC` steps for real output, duration & exitCode.
+   * - Extracts `update_focus` -> live focus pulse, `update_steps` -> native Checklist, hides internal relay calls.
+   * - Parses `ERROR_MESSAGE` into visible error notices.
+   * - Auto-upgrades legacy v1 mirrored conversations cleanly to v2 on first load.
    */
   public syncTranscriptForConversation(conversationId: string): void {
-    // Never read transcript.jsonl while an active in-place ACP turn is streaming directly into EventStore
     if (this.activeCliRelayConvs.has(conversationId)) return;
     const transcriptPath = path.join(this.appDataDir, "brain", conversationId, ".system_generated", "logs", "transcript.jsonl");
     let stat: fs.Stats;
@@ -282,31 +1259,64 @@ export class AntigravityAdapter {
       return;
     }
 
-    const prevCursor = this.transcriptFileCursors.get(conversationId);
-    // O(1) stat fast-path: skip full file read & thousands of JSON.parse calls when file hasn't changed
-    if (prevCursor && prevCursor.size === stat.size && prevCursor.mtimeMs === stat.mtimeMs) {
-      return;
+    // Auto-upgrade legacy v1 mirrored events to v2 rich timeline once (only when real transcript exists)
+    const persistedCursor = this.store.getTranscriptCursor(conversationId);
+    const existingCount = this.store.getEventCount(conversationId);
+    const convRecord = this.store.getConversation(conversationId);
+    if (
+      existingCount > 0 &&
+      (!persistedCursor || persistedCursor.schemaVersion < TRANSCRIPT_SCHEMA_VERSION) &&
+      (!convRecord || convRecord.source === "desktop_mirror" || convRecord.source === "conversation_service")
+    ) {
+      this.transcriptFileCursors.delete(conversationId);
+      this.seenTranscriptKeys.delete(conversationId);
+      this.pendingToolsByConv.delete(conversationId);
+      this.store.resetConversationEvents(conversationId, "schema_upgrade_v2");
     }
 
-    let lastStepIndex = this.mirroredStepIndices.get(conversationId) ?? -1;
-    // If we haven't indexed this session in memory yet, check if events were already persisted to SQLite
-    if (lastStepIndex === -1) {
-      const existingEvents = this.store.getEventsAfter(conversationId, 0, 2000);
-      for (const e of existingEvents) {
-        const match = /^step_(\d+)$/.exec(e.turnId);
-        if (match) {
-          lastStepIndex = Math.max(lastStepIndex, parseInt(match[1], 10));
-        }
+    let memCursor = this.transcriptFileCursors.get(conversationId);
+    if (!memCursor && persistedCursor && persistedCursor.schemaVersion === TRANSCRIPT_SCHEMA_VERSION) {
+      // Restore cursor across bridge restarts without duplicating events!
+      if (stat.size >= persistedCursor.fileOffset) {
+        memCursor = {
+          size: persistedCursor.fileSize,
+          mtimeMs: 0,
+          offset: persistedCursor.fileOffset,
+          remainder: "",
+          lastStepIndex: persistedCursor.lastStepIndex
+        };
+        this.transcriptFileCursors.set(conversationId, memCursor);
       }
     }
 
-    try {
-      // Incremental tail read when file only grew; full read if first time or truncated
-      let chunkText: string;
-      let nextRemainder = "";
-      const readOffset = prevCursor && stat.size >= prevCursor.offset ? prevCursor.offset : 0;
-      const prefix = prevCursor && stat.size >= prevCursor.offset ? prevCursor.remainder : "";
+    // O(1) fast-path when file unchanged
+    if (memCursor && memCursor.size === stat.size && memCursor.mtimeMs === stat.mtimeMs && memCursor.offset === stat.size) {
+      return;
+    }
 
+    let seenKeys = this.seenTranscriptKeys.get(conversationId);
+    if (!seenKeys) {
+      seenKeys = new Set<string>();
+      this.seenTranscriptKeys.set(conversationId, seenKeys);
+    }
+
+    let pendingTools = this.pendingToolsByConv.get(conversationId);
+    if (!pendingTools) {
+      pendingTools = [];
+      this.pendingToolsByConv.set(conversationId, pendingTools);
+    }
+
+    try {
+      const isIncrementalTail = Boolean(memCursor && stat.size >= memCursor.offset && memCursor.offset > 0);
+      const readOffset = isIncrementalTail ? memCursor!.offset : 0;
+      const prefix = isIncrementalTail ? memCursor!.remainder : "";
+      let lastStepIndex = memCursor ? memCursor.lastStepIndex : -1;
+
+      if (!isIncrementalTail) {
+        pendingTools.length = 0;
+      }
+
+      let chunkText = "";
       if (readOffset > 0) {
         const deltaLen = stat.size - readOffset;
         if (deltaLen <= 0) {
@@ -314,7 +1324,8 @@ export class AntigravityAdapter {
             size: stat.size,
             mtimeMs: stat.mtimeMs,
             offset: readOffset,
-            remainder: prefix
+            remainder: prefix,
+            lastStepIndex
           });
           return;
         }
@@ -332,11 +1343,9 @@ export class AntigravityAdapter {
 
       const endsWithNewline = chunkText.endsWith("\n");
       const lines = chunkText.split("\n");
-      if (!endsWithNewline && lines.length > 0) {
-        nextRemainder = lines.pop() || "";
-      }
+      const nextRemainder = (!endsWithNewline && lines.length > 0) ? (lines.pop() || "") : "";
 
-      let currentTurnId = this.lastUserTurnIdByConv.get(conversationId) || "step_0";
+      let emittedAny = false;
 
       for (const line of lines) {
         const trimmed = line.trim();
@@ -347,97 +1356,290 @@ export class AntigravityAdapter {
         } catch {
           continue;
         }
-        const stepIdx = typeof obj.step_index === "number" ? obj.step_index : -1;
-        const type = String(obj.type || "");
-        const stepTurnId = `step_${stepIdx}`;
 
-        // Always track the latest USER_INPUT turn ID even when skipping already-indexed lines,
-        // so incremental PLANNER_RESPONSE steps stay grouped in a single assistant turn.
+        const stepIdx = typeof obj.step_index === "number" ? obj.step_index : -1;
+        const createdAt = String(obj.created_at || "");
+        const type = String(obj.type || "");
+        const statusRaw = String(obj.status || "DONE").toUpperCase();
+        // Include status in key so a GENERIC step transitioning RUNNING -> DONE is NOT dropped!
+        const uniqueLineKey = `${stepIdx}:${type}:${statusRaw}:${createdAt}`;
+
+        if (seenKeys.has(uniqueLineKey)) continue;
+        seenKeys.add(uniqueLineKey);
+        if (seenKeys.size > 6000) {
+          // Prune oldest half to bound memory on ultra-long sessions
+          const keep = Array.from(seenKeys).slice(-3000);
+          seenKeys.clear();
+          for (const k of keep) seenKeys.add(k);
+        }
+
         if (type === "USER_INPUT") {
+          pendingTools.length = 0;
           const cleanText = extractUserRequestText(String(obj.content || ""));
           if (cleanText) {
-            currentTurnId = stepTurnId;
-            this.lastUserTurnIdByConv.set(conversationId, currentTurnId);
+            const skipDup =
+              this.consumeRecentMobilePrompt(conversationId, cleanText) ||
+              this.consumeRecentHookUserMsg(conversationId, cleanText);
+            if (!skipDup) {
+              this.store.appendEvent(conversationId, `step_${stepIdx}`, {
+                type: "userMessage",
+                clientMsgId: `desktop_step_${conversationId}_${stepIdx}`,
+                text: cleanText,
+                references: []
+              });
+              emittedAny = true;
+            }
           }
-          if (stepIdx <= lastStepIndex) continue;
-          if (cleanText && !this.consumeRecentMobilePrompt(conversationId, cleanText)) {
-            this.store.appendEvent(conversationId, stepTurnId, {
-              type: "userMessage",
-              clientMsgId: `desktop_step_${conversationId}_${stepIdx}`,
-              text: cleanText,
-              references: []
-            });
-          }
-          lastStepIndex = stepIdx;
+          lastStepIndex = Math.max(lastStepIndex, stepIdx);
           continue;
         }
 
-        if (stepIdx <= lastStepIndex) continue;
-
         if (type === "PLANNER_RESPONSE") {
+          const turnId = `step_${stepIdx}`;
           const thinking = String(obj.thinking || "").trim();
           const content = String(obj.content || "").trim();
-          const toolCalls = Array.isArray(obj.tool_calls) ? (obj.tool_calls as Array<{ name?: string; args?: Record<string, unknown> }>) : [];
-          const assistantTurnId = `${currentTurnId}_resp`;
+          const toolCalls = Array.isArray(obj.tool_calls)
+            ? (obj.tool_calls as Array<{ name?: string; args?: Record<string, unknown> }>)
+            : [];
 
           if (thinking) {
-            this.store.appendEvent(conversationId, assistantTurnId, {
+            this.store.appendEvent(conversationId, turnId, {
               type: "thinkingDelta",
-              delta: thinking + "\n",
-              completed: String(obj.status || "DONE") === "DONE" || Boolean(content)
+              delta: thinking,
+              completed: statusRaw === "DONE" || Boolean(content) || toolCalls.length > 0
             });
+            emittedAny = true;
+          }
+
+          if (content) {
+            this.store.appendEvent(conversationId, turnId, {
+              type: "textDelta",
+              delta: content,
+              completed: true
+            });
+            emittedAny = true;
           }
 
           for (let ti = 0; ti < toolCalls.length; ti++) {
             const tc = toolCalls[ti];
             const toolName = String(tc.name || "tool");
             const args = tc.args || {};
+            const predictedGenericIdx = stepIdx >= 0 ? stepIdx + 1 + ti : -1;
+            const callId = predictedGenericIdx >= 0
+              ? `step_tool_${predictedGenericIdx}`
+              : `desktop_${stepIdx}_${ti}`;
+
+            if (toolName === "update_focus") {
+              const focus = cleanArgString(args.focus);
+              if (focus) {
+                this.focusTextByConv.set(conversationId, focus);
+                if (isIncrementalTail) {
+                  this.store.appendEvent(conversationId, turnId, {
+                    type: "runStateChanged",
+                    state: "RUN_STATE_RUNNING",
+                    focus
+                  });
+                  emittedAny = true;
+                }
+              }
+              pendingTools.push({
+                callId,
+                turnId,
+                toolName,
+                summary: focus || "focus",
+                argumentsJson: "{}",
+                category: "agent",
+                hidden: true,
+                startedAtMs: Date.parse(createdAt) || Date.now()
+              });
+              continue;
+            }
+
+            if (toolName === "update_steps") {
+              const steps = parseUpdateStepsArgs(args);
+              if (steps.length > 0) {
+                this.store.appendEvent(conversationId, turnId, {
+                  type: "stepsUpdated",
+                  steps
+                });
+                emittedAny = true;
+              }
+              pendingTools.push({
+                callId,
+                turnId,
+                toolName,
+                summary: "steps",
+                argumentsJson: "{}",
+                category: "agent",
+                hidden: true,
+                startedAtMs: Date.parse(createdAt) || Date.now()
+              });
+              continue;
+            }
+
+            if (isInternalHiddenTool(toolName, args)) {
+              pendingTools.push({
+                callId,
+                turnId,
+                toolName,
+                summary: toolName,
+                argumentsJson: "{}",
+                category: "mcp",
+                hidden: true,
+                startedAtMs: Date.parse(createdAt) || Date.now()
+              });
+              continue;
+            }
+
             const summary = summarizeToolArgs(toolName, args);
-            this.store.appendEvent(conversationId, assistantTurnId, {
+            const category = inferToolCategory(toolName);
+            const argsJson = sanitizeToolArgsJson(args);
+            const toolEntry: PendingTranscriptTool = {
+              callId,
+              turnId,
+              toolName,
+              summary,
+              argumentsJson: argsJson,
+              category,
+              hidden: false,
+              startedAtMs: Date.parse(createdAt) || Date.now()
+            };
+            pendingTools.push(toolEntry);
+
+            if (isIncrementalTail) {
+              const focus = `执行 ${toolName}: ${summary.slice(0, 48)}`;
+              this.focusTextByConv.set(conversationId, focus);
+              this.store.appendEvent(conversationId, turnId, {
+                type: "runStateChanged",
+                state: "RUN_STATE_RUNNING",
+                focus
+              });
+            }
+
+            this.store.appendEvent(conversationId, turnId, {
               type: "toolCall",
               toolCall: {
-                callId: `desktop_${stepIdx}_${ti}`,
+                callId,
                 toolName,
-                category: inferToolCategory(toolName),
+                category,
                 summary,
-                argumentsJson: JSON.stringify(args).slice(0, 600),
+                argumentsJson: argsJson,
                 outputPreview: "",
-                status: String(obj.status || "DONE") === "DONE" ? "succeeded" : "running",
-                durationMs: 0
+                status: isIncrementalTail ? "running" : "succeeded",
+                durationMs: 0,
+                stepIndex: predictedGenericIdx >= 0 ? predictedGenericIdx : undefined
               }
             });
+            emittedAny = true;
           }
 
-          if (content) {
-            this.store.appendEvent(conversationId, assistantTurnId, {
-              type: "textDelta",
-              delta: content,
-              completed: true
-            });
-          }
-          lastStepIndex = stepIdx;
-        } else if (type === "ERROR_MESSAGE") {
-          lastStepIndex = stepIdx;
-        } else {
           lastStepIndex = Math.max(lastStepIndex, stepIdx);
+          continue;
         }
+
+        if (type === "GENERIC") {
+          let matched = pendingTools.shift();
+          // Cross-restart resilience: if Bridge restarted mid-turn between PLANNER_RESPONSE and GENERIC,
+          // recover the exact toolCall metadata from SQLite via deterministic `step_tool_${stepIdx}`!
+          if (!matched && stepIdx >= 0) {
+            const recovered = this.store.findLatestToolCallById(conversationId, `step_tool_${stepIdx}`);
+            if (recovered) {
+              matched = {
+                callId: recovered.toolCall.callId,
+                turnId: recovered.turnId,
+                toolName: recovered.toolCall.toolName,
+                summary: recovered.toolCall.summary,
+                argumentsJson: recovered.toolCall.argumentsJson,
+                category: recovered.toolCall.category,
+                hidden: false,
+                startedAtMs: Date.now()
+              };
+            }
+          }
+          if (matched && !matched.hidden) {
+            const rawContent = String(obj.content || "");
+            const parsedOut = parseGenericStepContent(rawContent, obj.exit_code);
+            const mappedStatus: "running" | "succeeded" | "failed" | "rejected" =
+              statusRaw === "RUNNING" ? "running" :
+              statusRaw === "CANCELED" || statusRaw === "CANCELLED" ? "rejected" :
+              statusRaw === "ERROR" || (parsedOut.exitCode !== undefined && parsedOut.exitCode !== 0) ? "failed" :
+              "succeeded";
+
+            if (mappedStatus === "running") {
+              pendingTools.unshift(matched);
+            }
+
+            this.store.appendEvent(conversationId, matched.turnId, {
+              type: "toolCall",
+              toolCall: {
+                callId: matched.callId,
+                toolName: matched.toolName,
+                category: matched.category,
+                summary: matched.summary,
+                argumentsJson: matched.argumentsJson,
+                outputPreview: parsedOut.outputPreview,
+                status: mappedStatus,
+                durationMs: parsedOut.durationMs,
+                exitCode: parsedOut.exitCode,
+                stepIndex: stepIdx >= 0 ? stepIdx : undefined
+              }
+            });
+            emittedAny = true;
+          }
+          lastStepIndex = Math.max(lastStepIndex, stepIdx);
+          continue;
+        }
+
+        if (type === "ERROR_MESSAGE") {
+          const errText = String(obj.error || obj.content || "桌面端模型请求异常").trim();
+          if (errText) {
+            this.store.appendEvent(conversationId, `step_${stepIdx}`, {
+              type: "syncNotice",
+              kind: "error",
+              title: "执行过程中出现异常",
+              message: errText.slice(0, 500),
+              conversationId
+            });
+            emittedAny = true;
+          }
+          lastStepIndex = Math.max(lastStepIndex, stepIdx);
+          continue;
+        }
+
+        lastStepIndex = Math.max(lastStepIndex, stepIdx);
       }
 
-      this.mirroredStepIndices.set(conversationId, lastStepIndex);
+      const nextOffset = stat.size - Buffer.byteLength(nextRemainder, "utf8");
       this.transcriptFileCursors.set(conversationId, {
         size: stat.size,
         mtimeMs: stat.mtimeMs,
-        offset: stat.size,
-        remainder: nextRemainder
+        offset: nextOffset,
+        remainder: nextRemainder,
+        lastStepIndex
       });
+      this.store.saveTranscriptCursor({
+        conversationId,
+        schemaVersion: TRANSCRIPT_SCHEMA_VERSION,
+        lastStepIndex,
+        fileOffset: nextOffset,
+        fileSize: stat.size,
+        updatedAtMs: Date.now()
+      });
+
+      if (emittedAny) {
+        this.store.notifyWorkspaceChanged();
+      }
     } catch {
-      // Ignore partial write races
+      // Ignore partial write races; watcher/timer will catch next tick
     }
   }
 
   /**
    * Creates a real Antigravity conversation inside `~/.gemini/antigravity` so Desktop & Mobile
-   * always share one single UUID (via ConversationService if available, else ACP `session/new`).
+   * always share one single UUID:
+   *   1) Official `ConversationService.CreateConversation` (if LS credentials available)
+   *   2) Active MCP App Relay `target: "new"` (if initialPrompt provided & a desktop relay is alive!)
+   *   3) Native `agy acp --app-data-dir antigravity` `session/new`
    */
   public async createDesktopSyncedConversation(params: {
     projectId: string;
@@ -446,13 +1648,12 @@ export class AntigravityAdapter {
     effort: string;
     initialPrompt?: string;
   }): Promise<Conversation> {
-    const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
-    const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+    const lsCreds = this.getDesktopLsCredentials();
     const now = Date.now();
     const project = this.store.getProject(params.projectId);
     const cwd = project?.rootPath && fs.existsSync(project.rootPath) ? project.rootPath : process.cwd();
 
-    if (!this.demoMode && lsAddr && csrf) {
+    if (!this.demoMode && lsCreds) {
       try {
         const body: Record<string, unknown> = {
           title: params.title || "新对话",
@@ -461,13 +1662,16 @@ export class AntigravityAdapter {
         if (params.projectId && params.projectId !== "outside-of-project" && !params.projectId.startsWith("proj_")) {
           body.projectId = params.projectId;
         }
+        if (params.initialPrompt && params.initialPrompt.trim().length > 0) {
+          body.prompt = [{ text: params.initialPrompt.trim() }];
+        }
 
-        const res = await fetch(`http://${lsAddr}/product.v1.ConversationService/CreateConversation`, {
+        const res = await fetch(`http://${lsCreds.address}/product.v1.ConversationService/CreateConversation`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
             "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": csrf
+            "x-antigravity-csrf-token": lsCreds.csrfToken
           },
           body: JSON.stringify(body),
           signal: AbortSignal.timeout(4000)
@@ -489,7 +1693,7 @@ export class AntigravityAdapter {
               projectId: data.conversation.metadata?.projectId || params.projectId || "outside-of-project",
               title: data.conversation.annotations?.title || params.title || "新对话",
               summary: params.initialPrompt?.slice(0, 80) || "",
-              runState: "RUN_STATE_IDLE",
+              runState: params.initialPrompt?.trim() ? "RUN_STATE_RUNNING" : "RUN_STATE_IDLE",
               model: params.model,
               effort: params.effort,
               pinned: false,
@@ -503,24 +1707,72 @@ export class AntigravityAdapter {
               source: "conversation_service"
             };
             this.store.upsertConversation(conv);
+            this.ensureTranscriptWatcher(createdId);
             if (params.initialPrompt && params.initialPrompt.trim().length > 0) {
-              await this.sendPrompt({
-                conversationId: createdId,
+              const turnId = `turn_${crypto.randomBytes(6).toString("hex")}`;
+              this.recordRecentMobilePrompt(createdId, params.initialPrompt.trim());
+              this.store.appendEvent(createdId, turnId, {
+                type: "userMessage",
                 clientMsgId: `init_${crypto.randomBytes(6).toString("hex")}`,
                 text: params.initialPrompt.trim(),
-                model: params.model,
-                effort: params.effort
+                references: []
+              });
+              this.store.appendEvent(createdId, turnId, {
+                type: "runStateChanged",
+                state: "RUN_STATE_RUNNING",
+                focus: "桌面端已创建并开始执行..."
               });
             }
             return this.store.getConversation(createdId) || conv;
           }
         }
       } catch {
-        // Fallback to ACP session/new below
+        // Fallback below
       }
     }
 
-    // Standalone / LaunchAgent mode: mint a real Antigravity UUID directly inside `~/.gemini/antigravity`
+    // Tier 2 for new conversation with initialPrompt: ask any active Desktop MCP App Relay to spawn a native desktop session (`target: "new"`)
+    if (!this.demoMode && params.initialPrompt && params.initialPrompt.trim().length > 0 && this.hasAnyActiveDesktopRelay()) {
+      const relayCreatedId = await this.dispatchNewConversationViaAnyRelay(params.initialPrompt.trim()).catch(() => null);
+      if (relayCreatedId) {
+        const conv: Conversation = {
+          id: relayCreatedId,
+          projectId: params.projectId,
+          title: params.title || params.initialPrompt.trim().slice(0, 34),
+          summary: params.initialPrompt.slice(0, 80),
+          runState: "RUN_STATE_RUNNING",
+          model: params.model,
+          effort: params.effort,
+          pinned: false,
+          starred: false,
+          archived: false,
+          tags: ["mobile"],
+          groupId: "",
+          latestSequence: 0,
+          createdAtMs: now,
+          updatedAtMs: now,
+          source: "desktop_mirror"
+        };
+        this.store.upsertConversation(conv);
+        this.ensureTranscriptWatcher(relayCreatedId);
+        const turnId = `turn_${crypto.randomBytes(6).toString("hex")}`;
+        this.recordRecentMobilePrompt(relayCreatedId, params.initialPrompt.trim());
+        this.store.appendEvent(relayCreatedId, turnId, {
+          type: "userMessage",
+          clientMsgId: `init_${crypto.randomBytes(6).toString("hex")}`,
+          text: params.initialPrompt.trim(),
+          references: []
+        });
+        this.store.appendEvent(relayCreatedId, turnId, {
+          type: "runStateChanged",
+          state: "RUN_STATE_RUNNING",
+          focus: "桌面端已启动同步对话..."
+        });
+        return this.store.getConversation(relayCreatedId) || conv;
+      }
+    }
+
+    // Tier 3: Mint a real Antigravity UUID directly inside `~/.gemini/antigravity` via ACP
     if (!this.demoMode) {
       const acpSessionId = await this.mintAcpDesktopSession(cwd).catch(() => null);
       if (acpSessionId) {
@@ -600,7 +1852,6 @@ export class AntigravityAdapter {
     const effort = params.effort || conv.effort || "high";
     const turnId = `turn_${crypto.randomBytes(6).toString("hex")}`;
 
-    // Auto-title empty "新对话" based on first user prompt
     if (conv.title === "新对话" || conv.title === "New Conversation") {
       const autoTitle = params.text.replace(/\s+/g, " ").trim().slice(0, 34);
       this.store.updateConversationFields(params.conversationId, { title: autoTitle, model, effort });
@@ -626,41 +1877,99 @@ export class AntigravityAdapter {
 
     const abort = new AbortController();
     this.activeAbortControllers.set(params.conversationId, abort);
+    const initialFocus = `正在派发至 ${model}...`;
+    this.focusTextByConv.set(params.conversationId, initialFocus);
     this.store.appendEvent(params.conversationId, turnId, {
       type: "runStateChanged",
       state: "RUN_STATE_RUNNING",
-      focus: `正在连接 ${model} (${effort})...`
+      focus: initialFocus
     });
 
     if (this.demoMode) {
       this.runSimulatedTurn(params.conversationId, turnId, params.text, params.references || [], abort.signal).catch((err) => {
         this.emitError(params.conversationId, turnId, String(err));
       });
-    } else {
-      // Execute directly IN-PLACE inside the shared Antigravity desktop conversation UUID via ACP.
-      // Never forks or spawns a duplicate desktop conversation!
-      this.runViaDesktopAcp(
-        conv,
-        turnId,
-        params.text,
-        model,
-        effort,
-        params.references || [],
-        params.attachments || [],
-        abort.signal
-      ).catch((err) => {
+      return { accepted: true, userMessageSequence: userEvt.sequence };
+    }
+
+    // Tier 1 (Optimal): Live MCP App Relay attached to this exact desktop conversation!
+    if (this.hasActiveDesktopRelay(params.conversationId)) {
+      this.dispatchViaDesktopMcpRelay(conv, turnId, params.text, params.references || []).catch((err) => {
         if (!abort.signal.aborted) {
           this.emitError(params.conversationId, turnId, err instanceof Error ? err.message : String(err));
         }
       });
+      return { accepted: true, userMessageSequence: userEvt.sequence };
     }
+
+    // Check if Desktop Antigravity holds an in-memory lock on this conversation
+    const desktopLocked = this.isLockedByDesktopLS(params.conversationId);
+    if (desktopLocked) {
+      const recentlyActiveHook = (Date.now() - (this.lastHookActivityByConv.get(params.conversationId) || 0)) < 15_000;
+      const isDesktopRunning = conv.runState === "RUN_STATE_RUNNING" || recentlyActiveHook;
+
+      if (isDesktopRunning) {
+        // Tier 2 (Zero-Click Running Hook Injection): inject seamlessly into Desktop's active execution loop!
+        this.dispatchViaRunningHookQueue(conv, turnId, params.text, params.references || []).catch((err) => {
+          if (!abort.signal.aborted) {
+            this.emitError(params.conversationId, turnId, err instanceof Error ? err.message : String(err));
+          }
+        });
+        return { accepted: true, userMessageSequence: userEvt.sequence };
+      }
+
+      // Brief grace wait in case a desktop relay iframe is mid-reconnect (< 500ms)
+      await new Promise((r) => setTimeout(r, 450));
+      if (this.hasActiveDesktopRelay(params.conversationId)) {
+        this.dispatchViaDesktopMcpRelay(conv, turnId, params.text, params.references || []).catch((err) => {
+          if (!abort.signal.aborted) {
+            this.emitError(params.conversationId, turnId, err instanceof Error ? err.message : String(err));
+          }
+        });
+        return { accepted: true, userMessageSequence: userEvt.sequence };
+      }
+
+      // Tier 4 (Graceful Non-Destructive Handoff Prompt — never corrupts desktop RAM nor pollutes chat markdown!)
+      this.activeAbortControllers.delete(params.conversationId);
+      this.focusTextByConv.set(params.conversationId, "可一键接力继续");
+      this.store.appendEvent(params.conversationId, turnId, {
+        type: "syncNotice",
+        kind: "desktop_locked_needs_handoff",
+        title: "该历史桌面会话尚未完成首次自动挂载",
+        message: "为保护桌面端内存上下文不被覆盖：轻点下方「无缝接力继续」可自动携带上下文同步执行，或在桌面端该窗口发任意一句激活永久直连。",
+        pendingPrompt: params.text,
+        conversationId: params.conversationId
+      });
+      this.store.appendEvent(params.conversationId, turnId, {
+        type: "runStateChanged",
+        state: "RUN_STATE_IDLE",
+        focus: "等待接力"
+      });
+      return { accepted: true, userMessageSequence: userEvt.sequence };
+    }
+
+    // Tier 3 (Cold Session / Desktop Closed): Resume directly in-place on the exact same UUID via ACP!
+    this.runViaDesktopAcp(
+      conv,
+      turnId,
+      params.text,
+      model,
+      effort,
+      params.references || [],
+      params.attachments || [],
+      abort.signal
+    ).catch((err) => {
+      if (!abort.signal.aborted) {
+        this.emitError(params.conversationId, turnId, err instanceof Error ? err.message : String(err));
+      }
+    });
 
     return { accepted: true, userMessageSequence: userEvt.sequence };
   }
 
   private async mintAcpDesktopSession(cwd: string): Promise<string | null> {
     return await new Promise<string | null>((resolve) => {
-      const proc = spawn("agy", ["acp", "--app-data-dir", this.appDataDirName, "--stdio"], {
+      const proc = spawn(this.resolveAgyBinary(), ["acp", "--app-data-dir", this.appDataDirName, "--stdio"], {
         cwd,
         env: { ...process.env },
         stdio: ["pipe", "pipe", "pipe"]
@@ -710,16 +2019,11 @@ export class AntigravityAdapter {
         jsonrpc: "2.0",
         id: 1,
         method: "initialize",
-        params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "agy-bridge", version: "1.0.0" } }
+        params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "agy-bridge", version: "2.0.0" } }
       });
     });
   }
 
-  /**
-   * Unified in-place execution engine via `agy acp --app-data-dir antigravity --stdio`.
-   * Appends turns directly to the exact same conversation UUID used by Desktop Antigravity
-   * (zero duplicate sessions, zero history-summary hacks, full KV-cache reuse, live streaming & approvals).
-   */
   private async runViaDesktopAcp(
     conv: Conversation,
     turnId: string,
@@ -748,12 +2052,11 @@ export class AntigravityAdapter {
     }
 
     this.activeCliRelayConvs.add(conv.id);
-    let streamedAnyText = false;
     let activeSessionId = targetResumeId || "";
     const toolCallState = new Map<string, { toolName: string; summary: string; argsJson: string; startedAtMs: number }>();
 
     try {
-      const proc = spawn("agy", acpArgs, {
+      const proc = spawn(this.resolveAgyBinary(), acpArgs, {
         cwd,
         env: { ...process.env },
         stdio: ["pipe", "pipe", "pipe"]
@@ -841,6 +2144,7 @@ export class AntigravityAdapter {
             requireBiometric: risk.requireBiometric
           }
         });
+        this.focusTextByConv.set(conv.id, `等待审批: ${toolName}`);
         this.store.appendEvent(conv.id, turnId, {
           type: "runStateChanged",
           state: "RUN_STATE_WAITING_APPROVAL",
@@ -888,7 +2192,6 @@ export class AntigravityAdapter {
           const content = (u.content || {}) as Record<string, unknown>;
           const delta = typeof content.text === "string" ? content.text : "";
           if (delta) {
-            streamedAnyText = true;
             this.store.appendEvent(conv.id, turnId, {
               type: "textDelta",
               delta,
@@ -902,13 +2205,35 @@ export class AntigravityAdapter {
             ? (u.args as Record<string, unknown>)
             : ((u.rawInput && typeof u.rawInput === "object") ? (u.rawInput as Record<string, unknown>) : {});
           const toolName = String(u.name || prev?.toolName || u.kind || "tool");
+
+          if (toolName === "update_focus") {
+            const focus = cleanArgString(rawArgs.focus);
+            if (focus) {
+              this.focusTextByConv.set(conv.id, focus);
+              this.store.appendEvent(conv.id, turnId, {
+                type: "runStateChanged",
+                state: "RUN_STATE_RUNNING",
+                focus
+              });
+            }
+            return;
+          }
+          if (toolName === "update_steps") {
+            const steps = parseUpdateStepsArgs(rawArgs);
+            if (steps.length > 0) {
+              this.store.appendEvent(conv.id, turnId, { type: "stepsUpdated", steps });
+            }
+            return;
+          }
+          if (isInternalHiddenTool(toolName, rawArgs)) return;
+
           const summary =
             String(u.title || "").trim() ||
             summarizeToolArgs(toolName, rawArgs) ||
             prev?.summary ||
             toolName;
           const argsJson = Object.keys(rawArgs).length > 0
-            ? JSON.stringify(rawArgs).slice(0, 600)
+            ? sanitizeToolArgsJson(rawArgs)
             : (prev?.argsJson || "{}");
           const startedAtMs = prev?.startedAtMs || Date.now();
           toolCallState.set(callId, { toolName, summary, argsJson, startedAtMs });
@@ -922,15 +2247,17 @@ export class AntigravityAdapter {
           let outputPreview = "";
           if (u.rawOutput !== undefined) {
             outputPreview = typeof u.rawOutput === "string"
-              ? u.rawOutput.slice(0, 700)
-              : JSON.stringify(u.rawOutput).slice(0, 700);
+              ? u.rawOutput.slice(0, 1200)
+              : JSON.stringify(u.rawOutput).slice(0, 1200);
           }
 
           if (status === "running") {
+            const focus = `执行 ${toolName}: ${summary.slice(0, 48)}`;
+            this.focusTextByConv.set(conv.id, focus);
             this.store.appendEvent(conv.id, turnId, {
               type: "runStateChanged",
               state: "RUN_STATE_RUNNING",
-              focus: `执行 ${toolName}: ${summary.slice(0, 48)}`
+              focus
             });
           }
 
@@ -1016,14 +2343,12 @@ export class AntigravityAdapter {
       signal.addEventListener("abort", onAbort, { once: true });
 
       try {
-        // 1. Initialize ACP handshake
         await callRpc("initialize", {
           protocolVersion: 1,
           clientCapabilities: {},
-          clientInfo: { name: "agy-bridge", version: "1.0.0" }
+          clientInfo: { name: "agy-bridge", version: "2.0.0" }
         }, 12_000);
 
-        // 2. Resume exact desktop conversation UUID in-place (or mint once for non-UUID legacy IDs)
         let sessionResp: Record<string, unknown>;
         if (targetResumeId) {
           try {
@@ -1034,7 +2359,6 @@ export class AntigravityAdapter {
             }, 20_000);
             activeSessionId = String(sessionResp.sessionId || targetResumeId);
           } catch {
-            // Fallback to session/load if resume rejected
             sessionResp = await callRpc("session/load", {
               sessionId: targetResumeId,
               cwd,
@@ -1051,12 +2375,8 @@ export class AntigravityAdapter {
           throw new Error("ACP did not return a valid sessionId");
         }
         this.cliSessionMap.set(conv.id, activeSessionId);
-        this.activeAcpHandles.set(conv.id, {
-          sessionId: activeSessionId,
-          cancel: onAbort
-        });
+        this.activeAcpHandles.set(conv.id, { sessionId: activeSessionId, cancel: onAbort });
 
-        // 3. Apply selected model & effort cleanly
         const modelsObj = (sessionResp.models || {}) as {
           currentModelId?: string;
           availableModels?: Array<{ modelId: string; name?: string }>;
@@ -1066,17 +2386,17 @@ export class AntigravityAdapter {
           await callRpc("session/set_model", { sessionId: activeSessionId, modelId: targetModelId }, 8_000).catch(() => {});
         }
 
-        // 4. Apply execution mode (matches desktop auto-approve for safe tools)
         const targetModeId = hostSettings.toolExecutionPolicy === "strict" ? "default" : "auto";
         await callRpc("session/set_mode", { sessionId: activeSessionId, modeId: targetModeId }, 6_000).catch(() => {});
 
+        const thinkingFocus = `${model} 思考中...`;
+        this.focusTextByConv.set(conv.id, thinkingFocus);
         this.store.appendEvent(conv.id, turnId, {
           type: "runStateChanged",
           state: "RUN_STATE_RUNNING",
-          focus: `${model} 思考中...`
+          focus: thinkingFocus
         });
 
-        // 5. Build multimodal prompt blocks (text + optional iOS image attachments)
         const promptBlocks: Array<Record<string, unknown>> = [{ type: "text", text: fullPrompt }];
         for (const att of attachments) {
           if (att.dataBase64 && att.mimeType.startsWith("image/")) {
@@ -1088,13 +2408,11 @@ export class AntigravityAdapter {
           }
         }
 
-        // 6. Run turn in-place inside the shared Antigravity conversation
         await callRpc("session/prompt", {
           sessionId: activeSessionId,
           prompt: promptBlocks
         });
 
-        // 7. Release session immediately so switching back to Desktop Antigravity is zero-friction
         await callRpc("session/close", { sessionId: activeSessionId }, 5_000).catch(() => {});
       } finally {
         signal.removeEventListener("abort", onAbort);
@@ -1110,6 +2428,7 @@ export class AntigravityAdapter {
         this.store.appendEvent(conv.id, turnId, { type: "thinkingDelta", delta: "", completed: true });
         this.store.appendEvent(conv.id, turnId, { type: "textDelta", delta: "", completed: true });
         this.emitDiffSummary(conv.id, turnId, conv.projectId);
+        this.focusTextByConv.set(conv.id, "已完成");
         this.store.appendEvent(conv.id, turnId, {
           type: "runStateChanged",
           state: "RUN_STATE_IDLE",
@@ -1118,12 +2437,11 @@ export class AntigravityAdapter {
         this.onPushEvent?.(conv.id, "任务已完成", `${conv.title} 已完成回复`);
       }
     } finally {
-      this.advanceMirroredStepIndexToLatest(conv.id);
+      this.advanceMirroredCursorToLatest(conv.id);
       this.activeCliRelayConvs.delete(conv.id);
-      // Re-sync cursor after brief flush grace so trailing transcript writes never double-echo
       setTimeout(() => {
         if (!this.activeCliRelayConvs.has(conv.id)) {
-          this.advanceMirroredStepIndexToLatest(conv.id);
+          this.advanceMirroredCursorToLatest(conv.id);
         }
       }, 650);
     }
@@ -1131,14 +2449,14 @@ export class AntigravityAdapter {
 
   private recordRecentMobilePrompt(conversationId: string, text: string): void {
     const now = Date.now();
-    const list = (this.recentMobilePrompts.get(conversationId) || []).filter((x) => now - x.atMs < 20_000);
+    const list = (this.recentMobilePrompts.get(conversationId) || []).filter((x) => now - x.atMs < 30_000);
     list.push({ text: text.trim(), atMs: now });
     this.recentMobilePrompts.set(conversationId, list);
   }
 
   private consumeRecentMobilePrompt(conversationId: string, text: string): boolean {
     const now = Date.now();
-    const list = (this.recentMobilePrompts.get(conversationId) || []).filter((x) => now - x.atMs < 20_000);
+    const list = (this.recentMobilePrompts.get(conversationId) || []).filter((x) => now - x.atMs < 30_000);
     const trimmed = text.trim();
     const idx = list.findIndex((x) => x.text === trimmed || trimmed.endsWith(x.text));
     if (idx === -1) {
@@ -1150,14 +2468,43 @@ export class AntigravityAdapter {
     return true;
   }
 
-  private advanceMirroredStepIndexToLatest(conversationId: string): void {
+  private recordRecentHookUserMsg(conversationId: string, text: string): void {
+    const now = Date.now();
+    const list = (this.recentHookUserMsgs.get(conversationId) || []).filter((x) => now - x.atMs < 30_000);
+    list.push({ text: text.trim(), atMs: now });
+    this.recentHookUserMsgs.set(conversationId, list);
+  }
+
+  private hasRecentHookUserMsg(conversationId: string, text: string): boolean {
+    const now = Date.now();
+    const list = (this.recentHookUserMsgs.get(conversationId) || []).filter((x) => now - x.atMs < 30_000);
+    this.recentHookUserMsgs.set(conversationId, list);
+    const trimmed = text.trim();
+    return list.some((x) => x.text === trimmed);
+  }
+
+  private consumeRecentHookUserMsg(conversationId: string, text: string): boolean {
+    const now = Date.now();
+    const list = (this.recentHookUserMsgs.get(conversationId) || []).filter((x) => now - x.atMs < 30_000);
+    const trimmed = text.trim();
+    const idx = list.findIndex((x) => x.text === trimmed);
+    if (idx === -1) {
+      this.recentHookUserMsgs.set(conversationId, list);
+      return false;
+    }
+    list.splice(idx, 1);
+    this.recentHookUserMsgs.set(conversationId, list);
+    return true;
+  }
+
+  private advanceMirroredCursorToLatest(conversationId: string): void {
     const transcriptPath = path.join(this.appDataDir, "brain", conversationId, ".system_generated", "logs", "transcript.jsonl");
     if (!fs.existsSync(transcriptPath)) return;
     try {
       const stat = fs.statSync(transcriptPath);
       const raw = fs.readFileSync(transcriptPath, "utf8");
       const lines = raw.split("\n");
-      let maxIdx = this.mirroredStepIndices.get(conversationId) ?? -1;
+      let maxIdx = this.transcriptFileCursors.get(conversationId)?.lastStepIndex ?? -1;
       for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed.startsWith("{")) continue;
@@ -1170,14 +2517,20 @@ export class AntigravityAdapter {
           // ignore
         }
       }
-      if (maxIdx >= 0) {
-        this.mirroredStepIndices.set(conversationId, maxIdx);
-      }
       this.transcriptFileCursors.set(conversationId, {
         size: stat.size,
         mtimeMs: stat.mtimeMs,
         offset: stat.size,
-        remainder: ""
+        remainder: "",
+        lastStepIndex: maxIdx
+      });
+      this.store.saveTranscriptCursor({
+        conversationId,
+        schemaVersion: TRANSCRIPT_SCHEMA_VERSION,
+        lastStepIndex: maxIdx,
+        fileOffset: stat.size,
+        fileSize: stat.size,
+        updatedAtMs: Date.now()
       });
     } catch {
       // ignore
@@ -1188,9 +2541,8 @@ export class AntigravityAdapter {
     conversationId: string,
     annotations: { title?: string; pinned?: boolean; starred?: boolean; archived?: boolean }
   ): Promise<void> {
-    const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
-    const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
-    if (!lsAddr || !csrf) return;
+    const lsCreds = this.getDesktopLsCredentials();
+    if (!lsCreds) return;
     const clean: Record<string, unknown> = {};
     if (annotations.title !== undefined) clean.title = annotations.title;
     if (annotations.pinned !== undefined) clean.pinned = annotations.pinned;
@@ -1198,12 +2550,12 @@ export class AntigravityAdapter {
     if (annotations.archived !== undefined) clean.archived = annotations.archived;
     if (Object.keys(clean).length === 0) return;
 
-    await fetch(`http://${lsAddr}/product.v1.ConversationService/UpdateConversation`, {
+    await fetch(`http://${lsCreds.address}/product.v1.ConversationService/UpdateConversation`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "Connect-Protocol-Version": "1",
-        "x-antigravity-csrf-token": csrf
+        "x-antigravity-csrf-token": lsCreds.csrfToken
       },
       body: JSON.stringify({ conversationId, annotations: clean }),
       signal: AbortSignal.timeout(2500)
@@ -1211,15 +2563,14 @@ export class AntigravityAdapter {
   }
 
   public async deleteInDesktopLS(conversationId: string): Promise<void> {
-    const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
-    const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
-    if (!lsAddr || !csrf) return;
-    await fetch(`http://${lsAddr}/product.v1.ConversationService/DeleteConversation`, {
+    const lsCreds = this.getDesktopLsCredentials();
+    if (!lsCreds) return;
+    await fetch(`http://${lsCreds.address}/product.v1.ConversationService/DeleteConversation`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "Connect-Protocol-Version": "1",
-        "x-antigravity-csrf-token": csrf
+        "x-antigravity-csrf-token": lsCreds.csrfToken
       },
       body: JSON.stringify({ conversationId }),
       signal: AbortSignal.timeout(2500)
@@ -1233,11 +2584,7 @@ export class AntigravityAdapter {
   public cancelRun(conversationId: string): boolean {
     const handle = this.activeAcpHandles.get(conversationId);
     if (handle) {
-      try {
-        handle.cancel();
-      } catch {
-        // ignore
-      }
+      try { handle.cancel(); } catch { /* ignore */ }
       this.activeAcpHandles.delete(conversationId);
     }
     const abort = this.activeAbortControllers.get(conversationId);
@@ -1247,18 +2594,10 @@ export class AntigravityAdapter {
     }
     const proc = this.activeChildProcs.get(conversationId);
     if (proc) {
-      try {
-        proc.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
+      try { proc.kill("SIGTERM"); } catch { /* ignore */ }
       this.activeChildProcs.delete(conversationId);
     }
-    const poller = this.activeDesktopPollers.get(conversationId);
-    if (poller) {
-      clearInterval(poller);
-      this.activeDesktopPollers.delete(conversationId);
-    }
+    this.focusTextByConv.set(conversationId, "已中止");
     this.store.appendEvent(conversationId, `cancel_${Date.now()}`, {
       type: "runStateChanged",
       state: "RUN_STATE_IDLE",
@@ -1282,10 +2621,12 @@ export class AntigravityAdapter {
       decision: params.decision,
       reason: params.reason || ""
     });
+    const focus = params.decision === "APPROVAL_DECISION_DENY" ? "处理已拒绝命令" : "正在执行已批准命令";
+    this.focusTextByConv.set(params.conversationId, focus);
     this.store.appendEvent(params.conversationId, pending.turnId, {
       type: "runStateChanged",
       state: "RUN_STATE_RUNNING",
-      focus: params.decision === "APPROVAL_DECISION_DENY" ? "处理已拒绝命令" : "正在执行已批准命令"
+      focus
     });
     pending.resolve(params.decision, params.reason || "");
     return true;
@@ -1306,6 +2647,7 @@ export class AntigravityAdapter {
       selectedOptionIds: params.selectedOptionIds,
       customText: params.customText
     });
+    this.focusTextByConv.set(params.conversationId, "根据你的选择继续执行");
     this.store.appendEvent(params.conversationId, pending.turnId, {
       type: "runStateChanged",
       state: "RUN_STATE_RUNNING",
@@ -1436,8 +2778,8 @@ export class AntigravityAdapter {
       const reply = [
         `已完成针对 **「${text.slice(0, 48)}」** 的分析与执行：\n\n`,
         "### 核心变更摘要\n",
-        "- **桌面端双向实时同步**：新建对话直连官方 `ConversationService`，实时呈现于桌面端对应 Project 文件夹下。\n",
-        "- **逐 Token 流式输出**：实时解析 `text_delta`、`thinking_delta` 与工具执行状态，零模型配置报错。\n"
+        "- **双端自动实时同步**：全生命周期 Hook + `fs.watch` 增量解析 + 全局工作区流实时推送。\n",
+        "- **桌面级时间线对齐**：工具输出、耗时、退出码、任务步骤清单与分段正文完整一致。\n"
       ];
       for (const piece of reply) {
         await sleep(90);
@@ -1471,6 +2813,7 @@ export class AntigravityAdapter {
   }
 
   private emitError(conversationId: string, turnId: string, message: string): void {
+    this.focusTextByConv.set(conversationId, "执行出错");
     this.store.appendEvent(conversationId, turnId, {
       type: "runStateChanged",
       state: "RUN_STATE_ERROR",
@@ -1492,7 +2835,6 @@ export function resolveAcpModelId(
     effLower === "low" ? "low" :
     effLower === "medium" ? "medium" : "high";
 
-  // Direct exact match against available ACP model IDs first
   if (availableModels.some((x) => x.modelId.toLowerCase() === m)) {
     return availableModels.find((x) => x.modelId.toLowerCase() === m)!.modelId;
   }
@@ -1518,7 +2860,6 @@ export function resolveAcpModelId(
   const exact = availableModels.find((x) => x.modelId === candidate);
   if (exact) return exact.modelId;
 
-  // Fallback to same family if specific effort tier isn't offered
   const family = candidate.replace(/-(low|medium|high|xhigh)$/, "");
   const sameFamily = availableModels.find((x) => x.modelId.startsWith(family));
   if (sameFamily) return sameFamily.modelId;
@@ -1533,6 +2874,132 @@ function mapModelToConversationServiceTier(model: string): "pro" | "flash" | "fl
   return "flash";
 }
 
+function cleanArgString(v: unknown): string {
+  if (v === undefined || v === null) return "";
+  if (typeof v === "string") {
+    const trimmed = v.trim();
+    if (trimmed.startsWith("\"") && trimmed.endsWith("\"") && trimmed.length >= 2) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (typeof parsed === "string") return parsed.trim();
+      } catch {
+        return trimmed.slice(1, -1).trim();
+      }
+    }
+    return trimmed;
+  }
+  return String(v).trim();
+}
+
+function parseUpdateStepsArgs(args: Record<string, unknown>): StepChecklistItem[] {
+  let rawSteps: unknown = args.steps;
+  if (typeof rawSteps === "string") {
+    try {
+      rawSteps = JSON.parse(rawSteps);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(rawSteps)) return [];
+  const validStatuses = new Set(["pending", "in_progress", "done", "skipped", "failed"]);
+  const out: StepChecklistItem[] = [];
+  for (const item of rawSteps) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const title = cleanArgString(rec.title);
+    const st = cleanArgString(rec.status).toLowerCase();
+    if (!title) continue;
+    out.push({
+      title,
+      status: (validStatuses.has(st) ? st : "pending") as StepChecklistItem["status"]
+    });
+  }
+  return out;
+}
+
+function isInternalHiddenTool(toolName: string, args: Record<string, unknown>): boolean {
+  if (toolName === "open_agy_go_relay") return true;
+  if (toolName === "call_mcp_tool") {
+    const targetTool = cleanArgString(args.ToolName || args.toolName);
+    const targetServer = cleanArgString(args.ServerName || args.serverName);
+    if (targetTool === "open_agy_go_relay" || targetServer === "agy-go_relay") return true;
+  }
+  return false;
+}
+
+function sanitizeToolArgsJson(args: Record<string, unknown>): string {
+  const priorityKeys = ["Path", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath", "CommandLine", "toolSummary", "Query", "query", "ServerName", "ToolName"];
+  const heavyKeys = new Set(["Content", "Edits", "Replacement", "Target"]);
+  const cleaned: Record<string, unknown> = {};
+  for (const k of priorityKeys) {
+    if (k in args && args[k] !== undefined) {
+      cleaned[k] = typeof args[k] === "string" ? cleanArgString(args[k]).slice(0, 260) : args[k];
+    }
+  }
+  for (const [k, v] of Object.entries(args)) {
+    if (k in cleaned || v === undefined) continue;
+    if (heavyKeys.has(k)) {
+      if (typeof v === "string") {
+        cleaned[k] = cleanArgString(v).slice(0, 120) + (v.length > 120 ? "…" : "");
+      } else if (Array.isArray(v)) {
+        cleaned[k] = `[${v.length} edits]`;
+      }
+      continue;
+    }
+    cleaned[k] = typeof v === "string" ? cleanArgString(v).slice(0, 200) : v;
+  }
+  try {
+    return JSON.stringify(cleaned);
+  } catch {
+    return "{}";
+  }
+}
+
+export function parseGenericStepContent(raw: string, explicitExitCode?: unknown): {
+  outputPreview: string;
+  durationMs: number;
+  exitCode?: number;
+} {
+  let durationMs = 0;
+  let exitCode: number | undefined = typeof explicitExitCode === "number" ? explicitExitCode : undefined;
+
+  const createdMatch = /^Created At:\s*(.+)$/m.exec(raw);
+  const completedMatch = /^Completed At:\s*(.+)$/m.exec(raw);
+  if (createdMatch && completedMatch) {
+    const startMs = Date.parse(createdMatch[1].trim());
+    const endMs = Date.parse(completedMatch[1].trim());
+    if (!Number.isNaN(startMs) && !Number.isNaN(endMs) && endMs >= startMs) {
+      durationMs = Math.max(1, endMs - startMs);
+    }
+  }
+
+  // Strip leading Created At / Completed At header lines for clean user-facing preview
+  const lines = raw.split(/\r?\n/);
+  let bodyStart = 0;
+  while (bodyStart < lines.length && bodyStart < 3) {
+    const l = lines[bodyStart].trim();
+    if (l.startsWith("Created At:") || l.startsWith("Completed At:") || l === "") {
+      bodyStart++;
+    } else {
+      break;
+    }
+  }
+  const body = lines.slice(bodyStart).join("\n").trim();
+
+  if (exitCode === undefined) {
+    const codeMatch = /^Command exited with code (\d+)\.?/m.exec(body);
+    if (codeMatch) {
+      exitCode = parseInt(codeMatch[1], 10);
+    }
+  }
+
+  return {
+    outputPreview: body.slice(0, 1200),
+    durationMs,
+    exitCode
+  };
+}
+
 function extractUserRequestText(raw: string): string {
   const match = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(raw);
   if (match && match[1]) return match[1].trim();
@@ -1540,16 +3007,17 @@ function extractUserRequestText(raw: string): string {
 }
 
 function summarizeToolArgs(toolName: string, args: Record<string, unknown>): string {
-  const clean = (v: unknown) => String(v ?? "").replace(/^"|"$/g, "");
-  if (args.CommandLine) return clean(args.CommandLine).slice(0, 72);
-  if (args.Path) return path.basename(clean(args.Path));
-  if (args.AbsolutePath) return path.basename(clean(args.AbsolutePath));
-  if (args.TargetFile) return path.basename(clean(args.TargetFile));
-  if (args.DirectoryPath) return path.basename(clean(args.DirectoryPath)) || clean(args.DirectoryPath);
-  if (args.SearchPath) return path.basename(clean(args.SearchPath));
-  if (args.Query) return clean(args.Query).slice(0, 64);
-  if (args.query) return clean(args.query).slice(0, 64);
-  if (args.focus) return clean(args.focus).slice(0, 64);
+  if (args.toolSummary) return cleanArgString(args.toolSummary).slice(0, 72);
+  if (args.CommandLine) return cleanArgString(args.CommandLine).slice(0, 72);
+  if (args.Path) return path.basename(cleanArgString(args.Path));
+  if (args.AbsolutePath) return path.basename(cleanArgString(args.AbsolutePath));
+  if (args.TargetFile) return path.basename(cleanArgString(args.TargetFile));
+  if (args.DirectoryPath) return path.basename(cleanArgString(args.DirectoryPath)) || cleanArgString(args.DirectoryPath);
+  if (args.SearchPath) return path.basename(cleanArgString(args.SearchPath));
+  if (args.ToolName) return `${cleanArgString(args.ServerName || "mcp")}/${cleanArgString(args.ToolName)}`;
+  if (args.Query) return cleanArgString(args.Query).slice(0, 64);
+  if (args.query) return cleanArgString(args.query).slice(0, 64);
+  if (args.focus) return cleanArgString(args.focus).slice(0, 64);
   return toolName;
 }
 

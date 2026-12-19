@@ -1,4 +1,5 @@
 import Foundation
+import os
 import SwiftUI
 import LocalAuthentication
 import ActivityKit
@@ -22,7 +23,7 @@ public actor StreamCoalescerActor {
         buffer.append(envelope)
         let isUrgent: Bool
         switch envelope.payload {
-        case .approvalRequest, .questionPrompt, .runStateChanged, .userMessage:
+        case .approvalRequest, .questionPrompt, .runStateChanged, .userMessage, .stepsUpdated, .syncNotice:
             isUrgent = true
         default:
             isUrgent = false
@@ -64,6 +65,164 @@ public struct BuiltConversationSnapshot: Sendable {
 }
 
 public enum ChatTurnReducer {
+    /// Applies a single event envelope into a `ChatTurn` array using Desktop Antigravity's
+    /// chronological segment model (shared by both cold-load and live streaming).
+    public static func foldEvent(
+        _ evt: AgentEventEnvelope,
+        into turns: inout [ChatTurn]
+    ) {
+        @inline(__always)
+        func ensureAssistant(turnId: String, timestampMs: Int64) -> Int {
+            if let lastIdx = turns.indices.last, turns[lastIdx].role == .assistant {
+                return lastIdx
+            }
+            turns.append(ChatTurn(id: "asst_\(turnId)_\(evt.sequence)", role: .assistant, timestampMs: timestampMs))
+            return turns.count - 1
+        }
+
+        switch evt.payload {
+        case let .userMessage(clientMsgId, text, refs):
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let idx = turns.firstIndex(where: { $0.id == clientMsgId || $0.id == "user_\(evt.turnId)" }) {
+                turns[idx].isPendingOutbox = false
+                return
+            }
+            // Deduplicate immediate echo when mobile outbox & desktop transcript meet within 25s
+            if let last = turns.indices.last,
+               turns[last].role == .user,
+               turns[last].userText.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed,
+               abs(evt.timestampMs - turns[last].timestampMs) < 25_000 {
+                turns[last].isPendingOutbox = false
+                return
+            }
+            var turn = ChatTurn(id: clientMsgId.isEmpty ? "user_\(evt.sequence)" : clientMsgId, role: .user, timestampMs: evt.timestampMs)
+            turn.userText = text
+            turn.references = refs
+            turns.append(turn)
+
+        case let .thinkingDelta(delta, completed):
+            let idx = ensureAssistant(turnId: evt.turnId, timestampMs: evt.timestampMs)
+            if !delta.isEmpty {
+                turns[idx].thinkingText += delta
+            }
+            if completed { turns[idx].thinkingCompleted = true }
+
+            if let segIdx = turns[idx].segments.indices.last,
+               case let .thinking(segId, segKey, segText, segDone) = turns[idx].segments[segIdx],
+               (segKey == evt.turnId || !segDone) {
+                turns[idx].segments[segIdx] = .thinking(
+                    id: segId,
+                    turnKey: segKey,
+                    text: segText + delta,
+                    completed: segDone || completed
+                )
+            } else if !delta.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                turns[idx].segments.append(
+                    .thinking(
+                        id: "think_\(evt.turnId)_\(evt.sequence)",
+                        turnKey: evt.turnId,
+                        text: delta,
+                        completed: completed
+                    )
+                )
+            }
+
+        case let .textDelta(delta, completed):
+            let idx = ensureAssistant(turnId: evt.turnId, timestampMs: evt.timestampMs)
+            if !delta.isEmpty {
+                if !turns[idx].assistantMarkdown.isEmpty && !turns[idx].assistantMarkdown.hasSuffix("\n") && turns[idx].assistantCompleted {
+                    turns[idx].assistantMarkdown += "\n\n"
+                }
+                turns[idx].assistantMarkdown += delta
+            }
+            if completed { turns[idx].assistantCompleted = true }
+
+            if let segIdx = turns[idx].segments.indices.last,
+               case let .markdown(segId, segKey, segText, segDone) = turns[idx].segments[segIdx],
+               (segKey == evt.turnId || !segDone) {
+                turns[idx].segments[segIdx] = .markdown(
+                    id: segId,
+                    turnKey: segKey,
+                    text: segText + delta,
+                    completed: segDone || completed
+                )
+            } else if !delta.isEmpty {
+                turns[idx].segments.append(
+                    .markdown(
+                        id: "md_\(evt.turnId)_\(evt.sequence)",
+                        turnKey: evt.turnId,
+                        text: delta,
+                        completed: completed
+                    )
+                )
+            }
+
+        case let .toolCall(record):
+            let idx = ensureAssistant(turnId: evt.turnId, timestampMs: evt.timestampMs)
+            if let existing = turns[idx].toolCalls.firstIndex(where: { $0.callId == record.callId }) {
+                turns[idx].toolCalls[existing] = record
+            } else {
+                turns[idx].toolCalls.append(record)
+            }
+
+            // Update existing tool record in-place across any toolGroup in this turn (PreToolUse -> GENERIC)
+            var updatedInPlace = false
+            for sIdx in turns[idx].segments.indices.reversed() {
+                if case var .toolGroup(gId, gKey, gTools) = turns[idx].segments[sIdx],
+                   let tIdx = gTools.firstIndex(where: { $0.callId == record.callId }) {
+                    gTools[tIdx] = record
+                    turns[idx].segments[sIdx] = .toolGroup(id: gId, turnKey: gKey, tools: gTools)
+                    updatedInPlace = true
+                    break
+                }
+            }
+            if !updatedInPlace {
+                if let lastSegIdx = turns[idx].segments.indices.last,
+                   case var .toolGroup(gId, gKey, gTools) = turns[idx].segments[lastSegIdx] {
+                    gTools.append(record)
+                    turns[idx].segments[lastSegIdx] = .toolGroup(id: gId, turnKey: gKey, tools: gTools)
+                } else {
+                    turns[idx].segments.append(
+                        .toolGroup(
+                            id: "tools_\(evt.turnId)_\(evt.sequence)",
+                            turnKey: evt.turnId,
+                            tools: [record]
+                        )
+                    )
+                }
+            }
+
+        case let .stepsUpdated(steps):
+            guard !steps.isEmpty else { return }
+            let idx = ensureAssistant(turnId: evt.turnId, timestampMs: evt.timestampMs)
+            var existingId = "steps_\(evt.turnId)_\(evt.sequence)"
+            if let sIdx = turns[idx].segments.lastIndex(where: {
+                if case .steps = $0 { return true }
+                return false
+            }), case let .steps(prevId, _) = turns[idx].segments[sIdx] {
+                existingId = prevId
+                turns[idx].segments.remove(at: sIdx)
+            }
+            // Keep the live checklist anchored at the latest frontier of the turn (just like Desktop Antigravity)
+            turns[idx].segments.append(.steps(id: existingId, items: steps))
+
+        case let .syncNotice(kind, title, message, pendingPrompt, conversationId):
+            let idx = ensureAssistant(turnId: evt.turnId, timestampMs: evt.timestampMs)
+            let notice = SyncNoticeItem(
+                id: "notice_\(evt.sequence)",
+                kind: kind,
+                title: title,
+                message: message,
+                pendingPrompt: pendingPrompt,
+                conversationId: conversationId
+            )
+            turns[idx].segments.append(.notice(id: notice.id, notice: notice))
+
+        default:
+            break
+        }
+    }
+
     /// Folds raw event envelopes into coalesced `ChatTurn` view models off the main thread
     /// with zero UI mutations, zero haptics, and zero redundant RPC triggers.
     public static func build(from events: [AgentEventEnvelope], prewarmMarkdown: Bool = true) -> BuiltConversationSnapshot {
@@ -76,45 +235,11 @@ public enum ChatTurnReducer {
         var runState: RunState?
         var focusText: String?
 
-        @inline(__always)
-        func ensureAssistant(turnId: String, timestampMs: Int64) -> Int {
-            if let lastIdx = turns.indices.last, turns[lastIdx].role == .assistant {
-                return lastIdx
-            }
-            turns.append(ChatTurn(id: "asst_\(turnId)", role: .assistant, timestampMs: timestampMs))
-            return turns.count - 1
-        }
-
         for evt in events {
             if evt.sequence > lastSeq { lastSeq = evt.sequence }
             switch evt.payload {
-            case let .userMessage(clientMsgId, text, refs):
-                if let idx = turns.firstIndex(where: { $0.id == clientMsgId || $0.id == "user_\(evt.turnId)" }) {
-                    turns[idx].isPendingOutbox = false
-                    continue
-                }
-                var turn = ChatTurn(id: clientMsgId.isEmpty ? "user_\(evt.sequence)" : clientMsgId, role: .user, timestampMs: evt.timestampMs)
-                turn.userText = text
-                turn.references = refs
-                turns.append(turn)
-
-            case let .thinkingDelta(delta, completed):
-                let idx = ensureAssistant(turnId: evt.turnId, timestampMs: evt.timestampMs)
-                turns[idx].thinkingText += delta
-                if completed { turns[idx].thinkingCompleted = true }
-
-            case let .textDelta(delta, completed):
-                let idx = ensureAssistant(turnId: evt.turnId, timestampMs: evt.timestampMs)
-                turns[idx].assistantMarkdown += delta
-                if completed { turns[idx].assistantCompleted = true }
-
-            case let .toolCall(record):
-                let idx = ensureAssistant(turnId: evt.turnId, timestampMs: evt.timestampMs)
-                if let existing = turns[idx].toolCalls.firstIndex(where: { $0.callId == record.callId }) {
-                    turns[idx].toolCalls[existing] = record
-                } else {
-                    turns[idx].toolCalls.append(record)
-                }
+            case .userMessage, .thinkingDelta, .textDelta, .toolCall, .stepsUpdated, .syncNotice:
+                foldEvent(evt, into: &turns)
 
             case let .approvalRequest(req):
                 pendingApproval = req
@@ -152,10 +277,13 @@ public enum ChatTurnReducer {
         }
 
         if prewarmMarkdown {
-            // Pre-warm the most recent visible assistant turns off the main thread so the first UI frame is instant
-            let recentAssistantTurns = turns.reversed().filter { $0.role == .assistant && !$0.assistantMarkdown.isEmpty }.prefix(6)
+            let recentAssistantTurns = turns.reversed().filter { $0.role == .assistant }.prefix(6)
             for t in recentAssistantTurns {
-                MarkdownRenderCache.shared.prewarm(markdown: t.assistantMarkdown, turnPrefix: t.id)
+                for seg in t.segments {
+                    if case let .markdown(segId, _, text, _) = seg, !text.isEmpty {
+                        MarkdownRenderCache.shared.prewarm(markdown: text, turnPrefix: segId)
+                    }
+                }
             }
         }
 
@@ -212,6 +340,9 @@ public final class AgyAppStore {
         didSet { rebuildSidebarIndex() }
     }
     public var activeConversationId: String?
+    public var activeDesktopConversationId: String?
+    public var desktopRelayCount: Int = 0
+    public var isHandingOffConversation: Bool = false
     public var searchQuery: String = "" {
         didSet { if oldValue != searchQuery { rebuildSidebarIndex() } }
     }
@@ -265,13 +396,20 @@ public final class AgyAppStore {
 
     // Internal Tasks & High-Speed Caches
     private var eventStreamTask: Task<Void, Never>?
+    private var workspaceStreamTask: Task<Void, Never>?
     private var terminalStreamTask: Task<Void, Never>?
     private var lastSeenSeqByConv: [String: UInt64] = [:]
+    private var lastLocalPromptSentAt: Date = .distantPast
     private var snapshotCacheByConv: [String: BuiltConversationSnapshot] = [:]
     private var snapshotCacheOrder: [String] = []
     private var selectionGeneration: UInt64 = 0
     private var lastLiveActivityUpdate: ContinuousClock.Instant = .now - .seconds(10)
     private var liveActivity: Activity<AgyLiveActivityAttributes>?
+
+    public var activeDesktopConversation: ConversationItem? {
+        guard let id = activeDesktopConversationId else { return nil }
+        return conversations.first { $0.id == id }
+    }
 
     public var activeProject: ProjectItem? {
         projects.first { $0.id == activeProjectId } ?? projects.first
@@ -373,7 +511,14 @@ public final class AgyAppStore {
         if !transport.status.isConnected {
             await connect(to: host)
         } else {
+            // Unconditionally revive both SSE streams after iOS background suspension
+            // so silently-stalled TCP sockets never leave desktop/mobile out of sync!
+            startWorkspaceSubscription()
+            if let convId = activeConversationId {
+                startEventSubscription(conversationId: convId)
+            }
             await refreshConversations()
+            await flushOutbox()
         }
     }
 
@@ -562,6 +707,7 @@ public final class AgyAppStore {
                 await connect(to: next)
             } else {
                 eventStreamTask?.cancel()
+                workspaceStreamTask?.cancel()
                 projects = []
                 conversations = []
                 turns = []
@@ -632,7 +778,10 @@ public final class AgyAppStore {
 
             await convsTask
 
-            if let targetConv = activeConversationId ?? conversations.first?.id {
+            // Launch global real-time workspace SSE so desktop new sessions/titles/run states appear instantaneously
+            startWorkspaceSubscription()
+
+            if let targetConv = activeConversationId ?? activeDesktopConversationId ?? conversations.first?.id {
                 await selectConversation(targetConv, startStream: true)
             }
 
@@ -658,15 +807,142 @@ public final class AgyAppStore {
     }
 
     private func handleNetworkPathRecovered() async {
+        startWorkspaceSubscription()
         guard let convId = activeConversationId else { return }
         await flushOutbox()
         startEventSubscription(conversationId: convId)
     }
 
+    public func followDesktopActiveConversation() async {
+        guard let desktopId = activeDesktopConversationId else { return }
+        await selectConversation(desktopId, startStream: true)
+        AgyHaptics.selection()
+    }
+
+    public func handoffLockedConversation(sourceConversationId: String, pendingPrompt: String) async {
+        guard !isHandingOffConversation,
+              let host = activeHost,
+              let baseURL = transport.activeBaseURL else { return }
+        isHandingOffConversation = true
+        bannerError = nil
+        defer { isHandingOffConversation = false }
+
+        let session = transport.makePinnedSession(for: host)
+        struct HandoffResp: Decodable { let conversation: ConversationItem }
+        do {
+            let resp: HandoffResp = try await api.rpc(
+                method: "HandoffConversation",
+                body: [
+                    "sourceConversationId": sourceConversationId,
+                    "pendingPrompt": pendingPrompt,
+                    "model": selectedModel,
+                    "effort": selectedEffort
+                ],
+                host: host,
+                baseURL: baseURL,
+                usingRelay: transport.usingE2EERelay,
+                session: session
+            )
+            conversations.removeAll { $0.id == resp.conversation.id }
+            conversations.insert(resp.conversation, at: 0)
+            await localStore.saveConversations(conversations, hostId: host.hostId)
+            await selectConversation(resp.conversation.id, startStream: true)
+            AgyHaptics.success()
+        } catch {
+            bannerError = "接力创建失败：\(error.localizedDescription)"
+            AgyHaptics.error()
+        }
+    }
+
+    private func startWorkspaceSubscription() {
+        workspaceStreamTask?.cancel()
+        guard let host = activeHost, let baseURL = transport.activeBaseURL else { return }
+
+        workspaceStreamTask = Task { [weak self] in
+            guard let self else { return }
+            var backoffSec: Double = 1.0
+            while !Task.isCancelled {
+                let session = self.transport.makePinnedSession(for: host)
+                if self.transport.usingE2EERelay {
+                    await self.refreshConversations()
+                    try? await Task.sleep(for: .seconds(3.5))
+                    continue
+                }
+
+                do {
+                    let stream = self.api.subscribeWorkspace(host: host, baseURL: baseURL, session: session)
+                    backoffSec = 1.0
+                    let streamTask = Task {
+                        for try await frame in stream {
+                            if Task.isCancelled { break }
+                            switch frame {
+                            case let .snapshot(snap):
+                                await self.applyWorkspaceSnapshot(snap, hostId: host.hostId)
+                            case .heartbeat:
+                                break
+                            }
+                        }
+                    }
+                    try await streamTask.value
+                    if !Task.isCancelled {
+                        try? await Task.sleep(for: .milliseconds(800))
+                    }
+                } catch {
+                    if Task.isCancelled { break }
+                    try? await Task.sleep(for: .seconds(min(backoffSec, 8)))
+                    backoffSec = min(backoffSec * 1.5, 8)
+                }
+            }
+        }
+    }
+
+    private func applyWorkspaceSnapshot(_ snap: WorkspaceSnapshotPayload, hostId: String) async {
+        if !snap.projects.isEmpty {
+            self.projects = snap.projects
+            if self.expandedProjectIds.isEmpty {
+                for p in snap.projects.prefix(3) {
+                    self.expandedProjectIds.insert(p.id)
+                }
+            }
+        }
+        self.conversations = snap.conversations
+        self.activeDesktopConversationId = snap.activeDesktopConversationId
+        self.desktopRelayCount = snap.desktopRelayCount ?? 0
+
+        // Sync active conversation's runState & focusText from authoritative host snapshot
+        if let activeId = self.activeConversationId,
+           let liveConv = snap.conversations.first(where: { $0.id == activeId }) {
+            let withinOptimisticGrace = Date().timeIntervalSince(lastLocalPromptSentAt) < 2.5
+            if !withinOptimisticGrace {
+                if self.activeRunState != liveConv.runState && self.pendingApproval == nil && self.pendingQuestion == nil {
+                    self.activeRunState = liveConv.runState
+                    if liveConv.runState == .running {
+                        if self.activeRunStartedAt == nil { self.activeRunStartedAt = Date() }
+                    } else if liveConv.runState == .idle || liveConv.runState == .error {
+                        self.activeRunStartedAt = nil
+                    }
+                }
+                if let focus = liveConv.focusText, !focus.isEmpty {
+                    self.activeFocusText = focus
+                }
+            }
+        }
+
+        let storeRef = self.localStore
+        let convsCopy = snap.conversations
+        Task.detached(priority: .utility) {
+            await storeRef.saveConversations(convsCopy, hostId: hostId)
+        }
+    }
+
     public func refreshConversations() async {
         guard let host = activeHost, let baseURL = transport.activeBaseURL else { return }
         let session = transport.makePinnedSession(for: host)
-        struct ConvListResp: Decodable { let conversations: [ConversationItem] }
+        struct ConvListResp: Decodable {
+            let conversations: [ConversationItem]
+            let activeDesktopConversationId: String?
+            let desktopRelayCount: Int?
+        }
         do {
             let resp: ConvListResp = try await api.rpc(
                 method: "ListConversations",
@@ -677,6 +953,12 @@ public final class AgyAppStore {
                 session: session
             )
             self.conversations = resp.conversations
+            if let desktopId = resp.activeDesktopConversationId {
+                self.activeDesktopConversationId = desktopId
+            }
+            if let relayCount = resp.desktopRelayCount {
+                self.desktopRelayCount = relayCount
+            }
             await localStore.saveConversations(resp.conversations, hostId: host.hostId)
         } catch AgyAPIError.unauthorized {
             // Seamlessly re-authenticate on trusted LAN if bridge was reset
@@ -890,6 +1172,18 @@ public final class AgyAppStore {
         }
     }
 
+    private func handleStreamReset(hostId: String, conversationId: String) async {
+        await localStore.clearEvents(hostId: hostId, conversationId: conversationId)
+        lastSeenSeqByConv[conversationId] = 0
+        snapshotCacheByConv.removeValue(forKey: conversationId)
+        if activeConversationId == conversationId {
+            turns = []
+            pendingApproval = nil
+            pendingQuestion = nil
+            subagents = []
+        }
+    }
+
     private func startEventSubscription(conversationId: String) {
         eventStreamTask?.cancel()
         guard let host = activeHost, let baseURL = transport.activeBaseURL else { return }
@@ -900,48 +1194,87 @@ public final class AgyAppStore {
 
         eventStreamTask = Task { [weak self] in
             guard let self else { return }
-            var backoffSec: Double = 1.0
+            var backoffSec: Double = 0.8
+            var streamCursor: UInt64 = self.lastSeenSeqByConv[conversationId] ?? 0
+
             while !Task.isCancelled {
-                let afterSeq = self.lastSeenSeqByConv[conversationId] ?? 0
+                streamCursor = max(streamCursor, self.lastSeenSeqByConv[conversationId] ?? 0)
                 let session = self.transport.makePinnedSession(for: host)
 
                 if self.transport.usingE2EERelay {
-                    // Relay mode uses encrypted cursor polling
                     struct EventsResp: Decodable { let events: [AgentEventEnvelope] }
                     do {
                         let resp: EventsResp = try await self.api.rpc(
                             method: "GetEvents",
-                            body: ["conversationId": conversationId, "afterSequence": afterSeq],
+                            body: ["conversationId": conversationId, "afterSequence": streamCursor],
                             host: host,
                             baseURL: baseURL,
                             usingRelay: true,
                             session: session
                         )
                         for evt in resp.events {
+                            if evt.sequence > streamCursor { streamCursor = evt.sequence }
                             await coalescer.enqueue(evt)
                         }
-                        try? await Task.sleep(for: .milliseconds(700))
+                        try? await Task.sleep(for: .milliseconds(650))
                     } catch {
                         try? await Task.sleep(for: .seconds(min(backoffSec, 6)))
-                        backoffSec *= 1.5
+                        backoffSec = min(backoffSec * 1.5, 6)
                     }
                     continue
                 }
 
-                do {
-                    let stream = self.api.subscribeEvents(
-                        conversationId: conversationId,
-                        afterSequence: afterSeq,
-                        host: host,
-                        baseURL: baseURL,
-                        session: session
-                    )
-                    backoffSec = 1.0
-                    for try await envelope in stream {
+                // Heartbeat-guarded SSE session: detects silently stalled iOS background sockets in <= 22s
+                let lastActivity = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+                let stream = self.api.subscribeEvents(
+                    conversationId: conversationId,
+                    afterSequence: streamCursor,
+                    host: host,
+                    baseURL: baseURL,
+                    session: session
+                )
+
+                let readerTask = Task {
+                    for try await frame in stream {
                         if Task.isCancelled { break }
-                        await coalescer.enqueue(envelope)
+                        lastActivity.withLock { $0 = ContinuousClock.now }
+                        switch frame {
+                        case .heartbeat:
+                            break
+                        case .streamReset:
+                            streamCursor = 0
+                            await self.handleStreamReset(hostId: host.hostId, conversationId: conversationId)
+                        case let .event(envelope):
+                            if envelope.sequence > streamCursor {
+                                streamCursor = envelope.sequence
+                            }
+                            await coalescer.enqueue(envelope)
+                        }
+                    }
+                }
+
+                let watchdogTask = Task {
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .seconds(5))
+                        if Task.isCancelled { break }
+                        let idleFor = ContinuousClock.now - lastActivity.withLock { $0 }
+                        if idleFor > .seconds(22) {
+                            readerTask.cancel()
+                            break
+                        }
+                    }
+                }
+
+                do {
+                    try await readerTask.value
+                    watchdogTask.cancel()
+                    backoffSec = 0.8
+                    // Avoid tight 0ms reconnect spin on clean EOF
+                    if !Task.isCancelled {
+                        try? await Task.sleep(for: .milliseconds(600))
                     }
                 } catch {
+                    watchdogTask.cancel()
                     if Task.isCancelled { break }
                     try? await Task.sleep(for: .seconds(min(backoffSec, 8)))
                     backoffSec = min(backoffSec * 1.6, 8)
@@ -1013,33 +1346,8 @@ public final class AgyAppStore {
         urgentLiveActivityUpdate: inout Bool
     ) {
         switch evt.payload {
-        case let .userMessage(clientMsgId, text, refs):
-            if let idx = workingTurns.firstIndex(where: { $0.id == clientMsgId || $0.id == "user_\(evt.turnId)" }) {
-                workingTurns[idx].isPendingOutbox = false
-                return
-            }
-            var turn = ChatTurn(id: clientMsgId.isEmpty ? "user_\(evt.sequence)" : clientMsgId, role: .user, timestampMs: evt.timestampMs)
-            turn.userText = text
-            turn.references = refs
-            workingTurns.append(turn)
-
-        case let .thinkingDelta(delta, completed):
-            let idx = ensureAssistantTurn(turnId: evt.turnId, timestampMs: evt.timestampMs, in: &workingTurns)
-            workingTurns[idx].thinkingText += delta
-            if completed { workingTurns[idx].thinkingCompleted = true }
-
-        case let .textDelta(delta, completed):
-            let idx = ensureAssistantTurn(turnId: evt.turnId, timestampMs: evt.timestampMs, in: &workingTurns)
-            workingTurns[idx].assistantMarkdown += delta
-            if completed { workingTurns[idx].assistantCompleted = true }
-
-        case let .toolCall(record):
-            let idx = ensureAssistantTurn(turnId: evt.turnId, timestampMs: evt.timestampMs, in: &workingTurns)
-            if let existing = workingTurns[idx].toolCalls.firstIndex(where: { $0.callId == record.callId }) {
-                workingTurns[idx].toolCalls[existing] = record
-            } else {
-                workingTurns[idx].toolCalls.append(record)
-            }
+        case .userMessage, .thinkingDelta, .textDelta, .toolCall, .stepsUpdated, .syncNotice:
+            ChatTurnReducer.foldEvent(evt, into: &workingTurns)
 
         case let .approvalRequest(req):
             pendingApproval = req
@@ -1105,15 +1413,6 @@ public final class AgyAppStore {
         }
     }
 
-    private func ensureAssistantTurn(turnId: String, timestampMs: Int64, in workingTurns: inout [ChatTurn]) -> Int {
-        if let lastIdx = workingTurns.indices.last, workingTurns[lastIdx].role == .assistant {
-            return lastIdx
-        }
-        let id = "asst_\(turnId)"
-        workingTurns.append(ChatTurn(id: id, role: .assistant, timestampMs: timestampMs))
-        return workingTurns.count - 1
-    }
-
     // MARK: - User Actions
 
     public func sendCurrentPrompt() async {
@@ -1132,6 +1431,7 @@ public final class AgyAppStore {
         AgyHaptics.mediumTap()
 
         // Immediate tactile & visual feedback: show Live Execution Pulse at 0ms
+        lastLocalPromptSentAt = Date()
         activeRunState = .running
         activeRunStartedAt = Date()
         activeFocusText = "正在派发至 \(selectedModel)..."

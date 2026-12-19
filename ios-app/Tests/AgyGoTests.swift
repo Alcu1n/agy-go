@@ -296,8 +296,10 @@ final class AgyGoTests: XCTestCase {
         let coldBlocks = MarkdownRenderCache.shared.blocks(for: sample, turnPrefix: "bench_turn", isStreaming: false)
         for block in coldBlocks {
             switch block.kind {
-            case let .heading(_, t), let .paragraph(t), let .quote(t):
+            case let .heading(_, t), let .paragraph(t), let .quote(t), let .callout(_, t):
                 _ = MarkdownRenderCache.shared.inlineAttributed(t)
+            case .divider:
+                break
             case let .bulletList(items):
                 for item in items { _ = MarkdownRenderCache.shared.inlineAttributed(item) }
             case let .codeBlock(lang, code):
@@ -314,8 +316,10 @@ final class AgyGoTests: XCTestCase {
         let warmBlocks = MarkdownRenderCache.shared.blocks(for: sample, turnPrefix: "bench_turn", isStreaming: false)
         for block in warmBlocks {
             switch block.kind {
-            case let .heading(_, t), let .paragraph(t), let .quote(t):
+            case let .heading(_, t), let .paragraph(t), let .quote(t), let .callout(_, t):
                 _ = MarkdownRenderCache.shared.inlineAttributed(t)
+            case .divider:
+                break
             case let .bulletList(items):
                 for item in items { _ = MarkdownRenderCache.shared.inlineAttributed(item) }
             case let .codeBlock(lang, code):
@@ -377,5 +381,53 @@ final class AgyGoTests: XCTestCase {
         XCTAssertEqual(snapshot.turns[0].userLineCount, 3)
         XCTAssertTrue(snapshot.turns[1].assistantCompleted)
         XCTAssertLessThan(elapsedMs, 50.0)
+    }
+
+    func testChronologicalSegmentsPreserveInterleavedDesktopOrderAndInPlaceToolUpdates() {
+        let events: [AgentEventEnvelope] = [
+            AgentEventEnvelope(sequence: 1, timestampMs: 100, conversationId: "c1", turnId: "step_0", payload: .userMessage(clientMsgId: "u1", text: "审查架构", references: [])),
+            AgentEventEnvelope(sequence: 2, timestampMs: 110, conversationId: "c1", turnId: "step_2", payload: .thinkingDelta(delta: "先读核心代码", completed: true)),
+            AgentEventEnvelope(sequence: 3, timestampMs: 120, conversationId: "c1", turnId: "step_2", payload: .toolCall(ToolCallRecord(callId: "step_tool_3", toolName: "read_file", category: "read", summary: "server.ts", argumentsJson: "{}", outputPreview: "", status: "running", durationMs: 0))),
+            AgentEventEnvelope(sequence: 4, timestampMs: 130, conversationId: "c1", turnId: "step_2", payload: .toolCall(ToolCallRecord(callId: "step_tool_3", toolName: "read_file", category: "read", summary: "server.ts", argumentsJson: "{}", outputPreview: "100 lines loaded", status: "succeeded", durationMs: 85, exitCode: 0))),
+            AgentEventEnvelope(sequence: 5, timestampMs: 140, conversationId: "c1", turnId: "step_2", payload: .textDelta(delta: "已完成第一阶段读取。", completed: true)),
+            AgentEventEnvelope(sequence: 6, timestampMs: 150, conversationId: "c1", turnId: "step_4", payload: .stepsUpdated([StepChecklistItem(title: "检查同步", status: "done"), StepChecklistItem(title: "运行测试", status: "in_progress")])),
+            AgentEventEnvelope(sequence: 7, timestampMs: 160, conversationId: "c1", turnId: "step_5", payload: .textDelta(delta: "最终结论：全部通过。", completed: true)),
+            AgentEventEnvelope(sequence: 8, timestampMs: 170, conversationId: "c1", turnId: "step_6", payload: .syncNotice(kind: "desktop_locked_needs_handoff", title: "需要接力", message: "一键接力", pendingPrompt: "继续", conversationId: "c1"))
+        ]
+
+        let snapshot = ChatTurnReducer.build(from: events, prewarmMarkdown: false)
+        XCTAssertEqual(snapshot.turns.count, 2)
+        let segs = snapshot.turns[1].segments
+        XCTAssertEqual(segs.count, 6)
+
+        if case let .toolGroup(_, _, tools) = segs[1] {
+            XCTAssertEqual(tools.count, 1, "In-place tool update must not duplicate tool rows")
+            XCTAssertEqual(tools[0].status, "succeeded")
+            XCTAssertEqual(tools[0].outputPreview, "100 lines loaded")
+            XCTAssertEqual(tools[0].durationMs, 85)
+        } else {
+            XCTFail("Expected toolGroup at index 1")
+        }
+
+        if case let .markdown(_, _, text1, _) = segs[2],
+           case let .markdown(_, _, text2, _) = segs[4] {
+            XCTAssertEqual(text1, "已完成第一阶段读取。")
+            XCTAssertEqual(text2, "最终结论：全部通过。")
+        } else {
+            XCTFail("Expected separate markdown segments for distinct planner steps")
+        }
+
+        if case let .steps(_, items) = segs[3] {
+            XCTAssertEqual(items.count, 2)
+        } else {
+            XCTFail("Expected steps segment at index 3")
+        }
+
+        if case let .notice(_, notice) = segs[5] {
+            XCTAssertEqual(notice.kind, "desktop_locked_needs_handoff")
+            XCTAssertEqual(notice.pendingPrompt, "继续")
+        } else {
+            XCTFail("Expected syncNotice segment at index 5")
+        }
     }
 }

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { AgyBridgeServer } from "../src/server.ts";
-import { resolveAcpModelId } from "../src/antigravity-adapter.ts";
+import { parseGenericStepContent, resolveAcpModelId } from "../src/antigravity-adapter.ts";
 import { classifyRisk } from "../src/security.ts";
 
 describe("Agy-Go Bridge Daemon E2E", () => {
@@ -204,5 +204,96 @@ describe("Agy-Go Bridge Daemon E2E", () => {
     assert.equal(resolveAcpModelId("Gemini 4 Neon", "xhigh", available), "gemini-4-neon-xhigh");
     assert.equal(resolveAcpModelId("Gemini 4 Carbon", "xhigh", available), "gemini-4-carbon-high");
     assert.equal(resolveAcpModelId("Claude Opus 4.5", "high", available), "claude-opus-5-5-high");
+
+    // Verify Desktop MCP App live relay pull/ack endpoints
+    const pullPromise = fetch(`${baseUrl}/v1/admin/desktop-relay/pull`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ relayId: "relay_test_1", conversationId: created.id, canSendMessage: true })
+    }).then((r) => r.json() as Promise<{ ok: boolean; command: { commandId: string; text: string } | null }>);
+
+    // Wait briefly so relay registers active heartbeat
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(server.adapter.hasActiveDesktopRelay(created.id), true);
+    const checkResp = await (await fetch(`${baseUrl}/v1/admin/desktop-relay/check?conversationId=${encodeURIComponent(created.id)}`)).json() as {
+      ok: boolean;
+      relayConnected: boolean;
+    };
+    assert.equal(checkResp.ok, true);
+    assert.equal(checkResp.relayConnected, true);
+    const adminWithRelay = await (await fetch(`${baseUrl}/v1/admin/status`)).json() as { desktopRelays: Array<{ relayId: string }> };
+    assert.ok(adminWithRelay.desktopRelays.some((r) => r.relayId === "relay_test_1"));
+
+    // Dispatch a command directly through desktop relay and verify immediate delivery + ACK
+    const dispatchTask = (server.adapter as unknown as {
+      dispatchViaDesktopMcpRelay: (conv: unknown, turnId: string, text: string, refs: unknown[]) => Promise<void>;
+    }).dispatchViaDesktopMcpRelay(server.store.getConversation(created.id), "turn_relay_test", "hello desktop", []);
+
+    const pulled = await pullPromise;
+    assert.equal(pulled.ok, true);
+    assert.ok(pulled.command && pulled.command.text === "hello desktop");
+
+    const ackRes = await fetch(`${baseUrl}/v1/admin/desktop-relay/ack`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ commandId: pulled.command.commandId, ok: true })
+    });
+    assert.equal(ackRes.status, 200);
+    await dispatchTask;
+
+    // Verify unbounded event replay (> 1100 events never silently truncated at 1000!)
+    const longConv = (await rpc("CreateConversation", {
+      projectId: projects[0].id,
+      title: "Unbounded Replay Test"
+    })).conversation as { id: string };
+    for (let i = 0; i < 1150; i++) {
+      server.store.appendEvent(longConv.id, `t_${i}`, {
+        type: "textDelta",
+        delta: "x",
+        completed: false
+      });
+    }
+    const allLongEvents = (await rpc("GetEvents", {
+      conversationId: longConv.id,
+      afterSequence: 0
+    })).events as Array<{ sequence: number }>;
+    assert.equal(allLongEvents.length, 1150, "Must return all >1000 events without truncation");
+
+    // Verify GENERIC tool step output/duration/exitCode parser
+    const parsedGeneric = parseGenericStepContent(
+      "Created At: 2026-12-19T15:24:25+08:00\nCompleted At: 2026-12-19T15:24:28+08:00\nCommand exited with code 0.\n\nCommand output:\nALL_TESTS_PASSED"
+    );
+    assert.equal(parsedGeneric.durationMs, 3000);
+    assert.equal(parsedGeneric.exitCode, 0);
+    assert.ok(parsedGeneric.outputPreview.includes("ALL_TESTS_PASSED"));
+    assert.ok(!parsedGeneric.outputPreview.includes("Created At:"));
+
+    // Verify global /v1/workspace/stream SSE emits live workspace_snapshot immediately
+    const wsAbort = new AbortController();
+    const wsRes = await fetch(`${baseUrl}/v1/workspace/stream`, {
+      headers: { Authorization: `Bearer ${authToken}` },
+      signal: wsAbort.signal
+    });
+    assert.equal(wsRes.status, 200);
+    const reader = wsRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let wsBuf = "";
+    while (!wsBuf.includes("workspace_snapshot")) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      wsBuf += decoder.decode(value, { stream: true });
+    }
+    wsAbort.abort();
+    assert.ok(wsBuf.includes("event: workspace_snapshot"));
+    assert.ok(wsBuf.includes(longConv.id));
+
+    // Verify HandoffConversation creates a synced follow-up conversation carrying context
+    const handoff = await rpc("HandoffConversation", {
+      sourceConversationId: created.id,
+      pendingPrompt: "请继续执行剩余检查"
+    });
+    const handedConv = handoff.conversation as { id: string; title: string };
+    assert.ok(handedConv.id && handedConv.id !== created.id);
+    assert.ok(handedConv.title.includes("↳"));
   });
 });

@@ -269,14 +269,15 @@ public final class AgyAPIClient: Sendable {
         throw AgyAPIError.serverError(envelope.error ?? "Relay RPC failed")
     }
 
-    /// Server-Sent Events real-time conversation stream with monotonic cursor resume (`afterSequence`).
+    /// Server-Sent Events real-time conversation stream with monotonic cursor resume (`afterSequence`),
+    /// `stream_reset` handling, and heartbeat frames for stale-socket watchdog detection.
     public func subscribeEvents(
         conversationId: String,
         afterSequence: UInt64,
         host: HostProfile,
         baseURL: URL,
         session: URLSession
-    ) -> AsyncThrowingStream<AgentEventEnvelope, Error> {
+    ) -> AsyncThrowingStream<EventStreamFrame, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 var comps = URLComponents(url: baseURL.appendingPathComponent("v1/events/stream"), resolvingAgainstBaseURL: false)
@@ -299,13 +300,79 @@ public final class AgyAPIClient: Sendable {
                         continuation.finish(throwing: AgyAPIError.serverError("SSE Stream 握手失败"))
                         return
                     }
+                    var currentEventName = "agent_event"
                     for try await line in bytes.lines {
                         if Task.isCancelled { break }
+                        if line.hasPrefix(":") {
+                            continuation.yield(.heartbeat)
+                            continue
+                        }
+                        if line.hasPrefix("event: ") {
+                            currentEventName = String(line.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+                            continue
+                        }
+                        guard line.hasPrefix("data: ") else { continue }
+                        let jsonStr = String(line.dropFirst(6))
+                        guard let data = jsonStr.data(using: .utf8) else { continue }
+
+                        if currentEventName == "stream_reset" {
+                            struct ResetMsg: Decodable { let reason: String? }
+                            let reason = (try? decoder.decode(ResetMsg.self, from: data))?.reason ?? "reset"
+                            continuation.yield(.streamReset(reason: reason))
+                            currentEventName = "agent_event"
+                            continue
+                        }
+
+                        if let envelope = try? decoder.decode(AgentEventEnvelope.self, from: data) {
+                            continuation.yield(.event(envelope))
+                        }
+                        currentEventName = "agent_event"
+                    }
+                    continuation.finish()
+                } catch {
+                    if !Task.isCancelled {
+                        continuation.finish(throwing: error)
+                    } else {
+                        continuation.finish()
+                    }
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// Global Workspace SSE stream: delivers instant project/conversation creation, title updates,
+    /// desktop run states, and active desktop focus changes without manual pull-to-refresh.
+    public func subscribeWorkspace(
+        host: HostProfile,
+        baseURL: URL,
+        session: URLSession
+    ) -> AsyncThrowingStream<WorkspaceStreamFrame, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                let url = baseURL.appendingPathComponent("v1/workspace/stream")
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 3600
+                req.setValue("Bearer \(host.authToken)", forHTTPHeaderField: "Authorization")
+                req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+
+                do {
+                    let (bytes, resp) = try await session.bytes(for: req)
+                    guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                        continuation.finish(throwing: AgyAPIError.serverError("Workspace SSE 握手失败"))
+                        return
+                    }
+                    for try await line in bytes.lines {
+                        if Task.isCancelled { break }
+                        if line.hasPrefix(":") {
+                            continuation.yield(.heartbeat)
+                            continue
+                        }
                         guard line.hasPrefix("data: ") else { continue }
                         let jsonStr = String(line.dropFirst(6))
                         if let data = jsonStr.data(using: .utf8),
-                           let envelope = try? decoder.decode(AgentEventEnvelope.self, from: data) {
-                            continuation.yield(envelope)
+                           let snap = try? decoder.decode(WorkspaceSnapshotPayload.self, from: data) {
+                            continuation.yield(.snapshot(snap))
                         }
                     }
                     continuation.finish()

@@ -1,0 +1,12 @@
+{
+  "name": "agy-go",
+  "displayName": "Agy Go",
+  "version": "2.0.0",
+  "description": "Agy Go 双端自动实时同步插件：开启后自动与 iPhone Agy Go 保持全生命周期实时双向同步，无需手动配置，内置扫码配对面板。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "查看 Agy Go 手机配对二维码",
+    "检查 Agy Go 双端实时同步状态",
+    "打开 Agy Go 同步面板"
+  ]
+}
