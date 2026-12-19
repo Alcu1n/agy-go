@@ -639,7 +639,7 @@ export class AgyBridgeServer {
           tailscaleHostname: this.discovery.detectTailscaleHostname() || "",
           relayChannelId: this.security.identity.relayChannelId,
           availableModels: this.workspace.discoverModels(),
-          capabilities: ["acp", "conversation_service", "desktop_mirror", "git_diff", "pty", "artifacts", "e2ee_push"],
+          capabilities: ["acp", "conversation_service", "desktop_mirror", "git_diff", "pty", "artifacts", "e2ee_push", "account_quota"],
           slashCommands: this.workspace.discoverSlashCommandsAndSkills(),
           pairedDevices: this.security.listDevices()
         };
@@ -850,6 +850,11 @@ export class AgyBridgeServer {
 
       case "GetHostSettings":
         return { settings: this.store.getHostSettings(), keepAwakeActive: this.discovery.isKeepAwakeActive() };
+
+      case "GetAccountQuota": {
+        const quota = await this.adapter.getAccountQuota(Boolean(body.forceRefresh));
+        return { quota };
+      }
 
       case "UpdateHostSettings": {
         const next = this.store.saveHostSettings({ ...this.store.getHostSettings(), ...(body.settings as Partial<HostSettings>) });

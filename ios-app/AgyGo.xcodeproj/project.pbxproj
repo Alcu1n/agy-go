@@ -43,6 +43,7 @@
 		D9333426A417A915C8995703 /* RootNavigationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7BB0D57A5CBDA9A5C4F3F19 /* RootNavigationView.swift */; };
 		E2F818331339F822009D8C5A /* AgyGoTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C413761197B963136C073EF4 /* AgyGoTests.swift */; };
 		E34DE2C1802254EA8478AAA4 /* AgyModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F62E9DB790B979C6F51746 /* AgyModels.swift */; };
+		E7759B68D8541B7FEB2F3995 /* AccountQuotaView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3ABE2237BF536F39D75EF0F /* AccountQuotaView.swift */; };
 		F212F6F38F99A3BB0EF34705 /* AgyE2EECrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AD23A333CD6850F3102CD33 /* AgyE2EECrypto.swift */; };
 		FEA130C0007ADFA9C2BFA5E6 /* PairingSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD44238DE13029268A950B4D /* PairingSheetView.swift */; };
 /* End PBXBuildFile section */
@@ -138,6 +139,7 @@
 		DD44238DE13029268A950B4D /* PairingSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingSheetView.swift; sourceTree = "<group>"; };
 		E8D8A7F68589935D197B2313 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		ECAD89B665D260CA51903E01 /* AgyGoApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgyGoApp.swift; sourceTree = "<group>"; };
+		F3ABE2237BF536F39D75EF0F /* AccountQuotaView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountQuotaView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -295,6 +297,7 @@
 		B0731BCEF9A84217A035314F /* HostWorkspace */ = {
 			isa = PBXGroup;
 			children = (
+				F3ABE2237BF536F39D75EF0F /* AccountQuotaView.swift */,
 				257DC188339C027574A368D5 /* WorkspaceSidebarView.swift */,
 			);
 			path = HostWorkspace;
@@ -505,6 +508,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E7759B68D8541B7FEB2F3995 /* AccountQuotaView.swift in Sources */,
 				D5476805BA4FC4FBFE88E06B /* AgyAPIClient.swift in Sources */,
 				792D699ED93479EBB8EE56E9 /* AgyAppIntents.swift in Sources */,
 				761BC0D4F634D3FD092DAFAA /* AgyAppStore.swift in Sources */,

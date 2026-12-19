@@ -963,3 +963,160 @@ public struct FilePreviewRequest: Identifiable, Equatable, Sendable {
         return raw
     }
 }
+
+// MARK: - Account Quota Models
+
+public struct QuotaBucketItem: Identifiable, Codable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let description: String?
+    public let window: String
+    public let remainingFraction: Double
+    public let resetTime: String?
+
+    public init(
+        id: String,
+        name: String,
+        description: String? = nil,
+        window: String,
+        remainingFraction: Double,
+        resetTime: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.description = description
+        self.window = window
+        self.remainingFraction = max(0, min(1, remainingFraction))
+        self.resetTime = resetTime
+    }
+
+    public var clampedFraction: Double {
+        max(0, min(1, remainingFraction))
+    }
+
+    public var remainingPercent: Int {
+        Int((clampedFraction * 100.0).rounded())
+    }
+
+    public var isWeekly: Bool {
+        window.lowercased() == "weekly" || id.lowercased().contains("week")
+    }
+
+    public var isFiveHour: Bool {
+        window.lowercased() == "5h" || id.lowercased().contains("5h")
+    }
+
+    public var resetDate: Date? {
+        guard let resetTime, !resetTime.isEmpty else { return nil }
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = isoFrac.date(from: resetTime) { return d }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        return iso.date(from: resetTime)
+    }
+
+    public func compactResetLabel(now: Date = Date()) -> String {
+        guard let date = resetDate else {
+            return remainingPercent >= 100 ? "已满额" : "滚动重置"
+        }
+        let sec = Int(date.timeIntervalSince(now))
+        if sec <= 60 { return "即将重置" }
+        let days = sec / 86_400
+        let hours = (sec % 86_400) / 3_600
+        let mins = (sec % 3_600) / 60
+        if days > 0 {
+            return hours > 0 ? "\(days)d \(hours)h" : "\(days)d"
+        }
+        if hours > 0 {
+            return mins > 0 ? "\(hours)h \(mins)m" : "\(hours)h"
+        }
+        return "\(max(1, mins))m"
+    }
+
+    public func localizedResetTimestamp() -> String? {
+        guard let date = resetDate else { return nil }
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "zh_CN")
+        fmt.dateFormat = "MM月dd日 HH:mm"
+        return fmt.string(from: date)
+    }
+}
+
+public struct QuotaGroupItem: Identifiable, Codable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let description: String?
+    public let buckets: [QuotaBucketItem]
+
+    public var shortTitle: String {
+        let lower = name.lowercased()
+        if lower.contains("gemini") { return "Gemini" }
+        if lower.contains("claude") || lower.contains("gpt") { return "Claude/GPT" }
+        return name
+    }
+
+    public var cleanDescription: String? {
+        guard let description, !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        let trimmed = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefixes = ["Models within this group: ", "Models in this group: "]
+        for prefix in prefixes {
+            if trimmed.lowercased().hasPrefix(prefix.lowercased()) {
+                return String(trimmed.dropFirst(prefix.count))
+            }
+        }
+        return trimmed
+    }
+
+    public var weeklyBucket: QuotaBucketItem? {
+        buckets.first(where: \.isWeekly)
+    }
+
+    public var fiveHourBucket: QuotaBucketItem? {
+        buckets.first(where: \.isFiveHour)
+    }
+
+    public func matches(modelName: String) -> Bool {
+        let m = modelName.lowercased()
+        let g = name.lowercased()
+        if m.contains("claude") || m.contains("gpt") || m.contains("sonnet") || m.contains("opus") {
+            return id == "third_party" || g.contains("claude") || g.contains("gpt")
+        }
+        if m.contains("gemini") || m.contains("orchestrator") {
+            return id == "gemini" || g.contains("gemini")
+        }
+        return false
+    }
+}
+
+public struct AccountQuotaSummary: Codable, Hashable, Sendable {
+    public let planName: String?
+    public let accountName: String?
+    public let maskedEmail: String?
+    public let description: String?
+    public let source: String
+    public let fetchedAtMs: Int64
+    public var stale: Bool
+    public let groups: [QuotaGroupItem]
+
+    public var sourceBadgeTitle: String {
+        switch source {
+        case "desktop_ls": return "桌面实时"
+        case "agy_cli": return "CLI 查询"
+        case "demo": return "演示数据"
+        default: return "宿主机"
+        }
+    }
+
+    public func preferredGroup(selectedId: String?, activeModel: String) -> QuotaGroupItem? {
+        if let selectedId, let matched = groups.first(where: { $0.id == selectedId }) {
+            return matched
+        }
+        if let matchedModel = groups.first(where: { $0.matches(modelName: activeModel) }) {
+            return matchedModel
+        }
+        return groups.first
+    }
+}

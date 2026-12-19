@@ -460,6 +460,11 @@ public final class AgyAppStore {
     // Settings & Modals
     public var hostSettings: HostSettingsModel = .default
     public var keepAwakeActive: Bool = false
+    public var accountQuota: AccountQuotaSummary?
+    public var isLoadingQuota: Bool = false
+    public var quotaError: String?
+    public var selectedQuotaGroupId: String?
+    private var lastQuotaFetchAt: Date = .distantPast
     public var isShowingPairingSheet = false
     public var isShowingSettingsSheet = false
     public var isShowingSidebarDrawer = false
@@ -595,6 +600,7 @@ public final class AgyAppStore {
             }
             await refreshConversations()
             await flushOutbox()
+            Task { await refreshAccountQuota(force: false) }
         }
     }
 
@@ -787,6 +793,8 @@ public final class AgyAppStore {
                 projects = []
                 conversations = []
                 turns = []
+                accountQuota = nil
+                quotaError = nil
             }
         }
     }
@@ -840,6 +848,7 @@ public final class AgyAppStore {
             async let convsTask: Void = refreshConversations()
             async let settingsTask: Void = refreshHostSettings()
             async let diffTask: Void = refreshWorkspaceDiff()
+            async let quotaTask: Void = refreshAccountQuota(force: true)
 
             let projResp = try await projFetch
             self.projects = projResp.projects
@@ -864,6 +873,7 @@ public final class AgyAppStore {
             // Finish secondary workspace metadata and outbox without blocking chat canvas display
             await settingsTask
             await diffTask
+            await quotaTask
             await flushOutbox()
         } catch AgyAPIError.unauthorized {
             // Seamlessly re-authenticate on trusted LAN if bridge was reset
@@ -2227,6 +2237,45 @@ public final class AgyAppStore {
         ) {
             self.hostSettings = resp.settings
             self.keepAwakeActive = resp.keepAwakeActive
+        }
+    }
+
+    public func refreshAccountQuota(force: Bool = false) async {
+        guard let host = activeHost, let baseURL = transport.activeBaseURL else { return }
+        if isLoadingQuota { return }
+        let elapsed = Date().timeIntervalSince(lastQuotaFetchAt)
+        if !force && accountQuota != nil && elapsed < 45 { return }
+        if force && accountQuota != nil && elapsed < 4 { return }
+
+        isLoadingQuota = true
+        defer { isLoadingQuota = false }
+
+        let session = transport.makePinnedSession(for: host)
+        struct QuotaResp: Decodable { let quota: AccountQuotaSummary? }
+        do {
+            let resp: QuotaResp = try await api.rpc(
+                method: "GetAccountQuota",
+                body: ["forceRefresh": force],
+                host: host,
+                baseURL: baseURL,
+                usingRelay: transport.usingE2EERelay,
+                session: session
+            )
+            lastQuotaFetchAt = Date()
+            if let q = resp.quota, !q.groups.isEmpty {
+                accountQuota = q
+                quotaError = nil
+            } else if accountQuota != nil {
+                accountQuota?.stale = true
+            } else {
+                quotaError = "暂未获取账号配额"
+            }
+        } catch {
+            if accountQuota != nil {
+                accountQuota?.stale = true
+            } else {
+                quotaError = "配额读取失败"
+            }
         }
     }
 

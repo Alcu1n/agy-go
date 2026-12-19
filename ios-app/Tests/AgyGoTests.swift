@@ -661,4 +661,157 @@ final class AgyGoTests: XCTestCase {
             }
         }
     }
+
+    @MainActor
+    func testAccountQuotaModelMatchingAndSnapshotRendering() throws {
+        let now = Date()
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+
+        let json = """
+        {
+          "planName": "Pro",
+          "accountName": "Alcuin M.K",
+          "maskedEmail": "al***@g***.com",
+          "description": "Within each group, models share a weekly limit and a 5-hour limit.",
+          "source": "desktop_ls",
+          "fetchedAtMs": \(Int64(now.timeIntervalSince1970 * 1000)),
+          "stale": false,
+          "groups": [
+            {
+              "id": "gemini",
+              "name": "Gemini Models",
+              "description": "Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen",
+              "buckets": [
+                {
+                  "id": "gemini-weekly",
+                  "name": "Weekly Limit Remaining",
+                  "window": "weekly",
+                  "remainingFraction": 0.34,
+                  "resetTime": "\(iso.string(from: now.addingTimeInterval(4 * 86_400 + 17 * 3_600)))"
+                },
+                {
+                  "id": "gemini-5h",
+                  "name": "Five Hour Limit Remaining",
+                  "window": "5h",
+                  "remainingFraction": 0.29,
+                  "resetTime": "\(iso.string(from: now.addingTimeInterval(1 * 3_600 + 42 * 60)))"
+                }
+              ]
+            },
+            {
+              "id": "third_party",
+              "name": "Claude and GPT models",
+              "description": "Claude Opus 5.5, Claude Sonnet 5.5",
+              "buckets": [
+                {
+                  "id": "3p-weekly",
+                  "name": "Weekly Limit Remaining",
+                  "window": "weekly",
+                  "remainingFraction": 0.54,
+                  "resetTime": "\(iso.string(from: now.addingTimeInterval(2 * 86_400 + 21 * 3_600)))"
+                },
+                {
+                  "id": "3p-5h",
+                  "name": "Five Hour Limit Remaining",
+                  "window": "5h",
+                  "remainingFraction": 1.0
+                }
+              ]
+            }
+          ]
+        }
+        """
+
+        let quota = try JSONDecoder().decode(AccountQuotaSummary.self, from: Data(json.utf8))
+        XCTAssertEqual(quota.planName, "Pro")
+        XCTAssertEqual(quota.sourceBadgeTitle, "桌面实时")
+        XCTAssertEqual(quota.preferredGroup(selectedId: nil, activeModel: "Gemini 4 Neon")?.id, "gemini")
+        XCTAssertEqual(quota.preferredGroup(selectedId: nil, activeModel: "Claude Opus 5.5")?.id, "third_party")
+        XCTAssertEqual(quota.preferredGroup(selectedId: "third_party", activeModel: "Gemini 4 Neon")?.id, "third_party")
+        XCTAssertEqual(quota.groups[0].fiveHourBucket?.remainingPercent, 29)
+        XCTAssertEqual(quota.groups[0].weeklyBucket?.remainingPercent, 34)
+        XCTAssertEqual(quota.groups[1].fiveHourBucket?.compactResetLabel(now: now), "已满额")
+        XCTAssertEqual(QuotaVisualStyle.statusAccessibilityWord(for: 0.12), "紧张")
+        XCTAssertEqual(QuotaVisualStyle.statusAccessibilityWord(for: 0.29), "偏低")
+        XCTAssertEqual(QuotaVisualStyle.statusAccessibilityWord(for: 0.54), "充裕")
+
+        let prefixedGroup = QuotaGroupItem(
+            id: "gemini",
+            name: "Gemini Models",
+            description: "Models within this group: Gemini Neon, Orchestrator (Carbon)",
+            buckets: []
+        )
+        XCTAssertEqual(prefixedGroup.cleanDescription, "Gemini Neon, Orchestrator (Carbon)")
+
+        // Optional pixel verification artifacts when AGY_RENDER_PREVIEW_DIR is set
+        if let outDir = ProcessInfo.processInfo.environment["AGY_RENDER_PREVIEW_DIR"], !outDir.isEmpty {
+            try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+            guard let windowScene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+                return
+            }
+
+            let store = AgyAppStore()
+            store.projects = [
+                ProjectItem(id: "p1", name: "Agy Go", rootPath: "/Volumes/DevSSD/Coding/Agy Go", gitBranch: "main", dirtyFileCount: 3, lastActiveMs: Int64(now.timeIntervalSince1970 * 1000)),
+                ProjectItem(id: "p2", name: "DesignTokens", rootPath: "/Volumes/DevSSD/Coding/Tokens", gitBranch: "feat/rings", dirtyFileCount: 0, lastActiveMs: Int64(now.timeIntervalSince1970 * 1000) - 3_600_000)
+            ]
+            store.conversations = [
+                ConversationItem(
+                    id: "c1", projectId: "p1", title: "侧边栏底部配额双圆环设计",
+                    summary: "已接入 RetrieveUserQuotaSummary", runState: .running,
+                    model: "Gemini 4 Neon", effort: "high", pinned: true, starred: false,
+                    archived: false, tags: [], groupId: "", latestSequence: 12,
+                    createdAtMs: Int64(now.timeIntervalSince1970 * 1000) - 600_000,
+                    updatedAtMs: Int64(now.timeIntervalSince1970 * 1000) - 30_000,
+                    source: "desktop_mirror", desktopLocked: true, desktopRelayActive: true
+                ),
+                ConversationItem(
+                    id: "c2", projectId: "p1", title: "Liquid Glass 模型选择器验收",
+                    summary: "", runState: .idle,
+                    model: "Claude Opus 5.5", effort: "medium", pinned: false, starred: false,
+                    archived: false, tags: [], groupId: "", latestSequence: 8,
+                    createdAtMs: Int64(now.timeIntervalSince1970 * 1000) - 7_200_000,
+                    updatedAtMs: Int64(now.timeIntervalSince1970 * 1000) - 1_800_000,
+                    source: "desktop_mirror"
+                )
+            ]
+            store.activeProjectId = "p1"
+            store.activeConversationId = "c1"
+            store.expandedProjectIds = ["p1"]
+            store.accountQuota = quota
+            store.selectedQuotaGroupId = "gemini"
+
+            let renders: [(String, UIUserInterfaceStyle, CGSize, AnyView)] = [
+                ("quota-sidebar-dark.png", .dark, CGSize(width: 312, height: 640), AnyView(WorkspaceSidebarView(store: store))),
+                ("quota-sidebar-light.png", .light, CGSize(width: 312, height: 640), AnyView(WorkspaceSidebarView(store: store))),
+                ("quota-sheet-dark.png", .dark, CGSize(width: 393, height: 680), AnyView(AccountQuotaDetailSheet(store: store))),
+                ("quota-sheet-light.png", .light, CGSize(width: 393, height: 680), AnyView(AccountQuotaDetailSheet(store: store)))
+            ]
+
+            for (fileName, style, size, rootView) in renders {
+                let vc = UIHostingController(rootView: rootView)
+                vc.overrideUserInterfaceStyle = style
+                let window = UIWindow(windowScene: windowScene)
+                window.frame = CGRect(origin: .zero, size: size)
+                window.overrideUserInterfaceStyle = style
+                window.rootViewController = vc
+                window.windowLevel = .alert + 1
+                window.makeKeyAndVisible()
+                vc.view.frame = window.bounds
+                vc.view.setNeedsLayout()
+                vc.view.layoutIfNeeded()
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.25))
+
+                let renderer = UIGraphicsImageRenderer(size: window.bounds.size)
+                let img = renderer.image { _ in
+                    window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+                }
+                if let png = img.pngData() {
+                    try? png.write(to: URL(fileURLWithPath: outDir).appendingPathComponent(fileName))
+                }
+                window.isHidden = true
+            }
+        }
+    }
 }

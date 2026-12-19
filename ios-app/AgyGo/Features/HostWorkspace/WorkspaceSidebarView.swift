@@ -38,9 +38,13 @@ public struct WorkspaceSidebarView: View {
             }
 
             Divider().overlay(AgyTheme.hairline)
+            SidebarQuotaFooterView(store: store)
             footerStatusBar
         }
         .background(AgyTheme.sidebarBackground)
+        .task {
+            await store.refreshAccountQuota(force: false)
+        }
     }
 
     // MARK: - Top Host Identity Header
@@ -553,6 +557,7 @@ public struct WorkspaceSidebarView: View {
         if let host = store.activeHost {
             await store.connect(to: host)
         }
+        await store.refreshAccountQuota(force: true)
         isRefreshing = false
     }
 }

@@ -5,7 +5,13 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { AgyBridgeServer } from "../src/server.ts";
-import { parseGenericStepContent, resolveAcpModelId } from "../src/antigravity-adapter.ts";
+import {
+  maskEmailAddress,
+  parseGenericStepContent,
+  parseQuotaSummaryPayload,
+  resolveAcpModelId,
+  validateLoopbackOrigin
+} from "../src/antigravity-adapter.ts";
 import { classifyRisk } from "../src/security.ts";
 
 describe("Agy-Go Bridge Daemon E2E", () => {
@@ -498,5 +504,106 @@ describe("Agy-Go Bridge Daemon E2E", () => {
     } finally {
       fs.rmSync(tmpAppDir, { recursive: true, force: true });
     }
+  });
+
+  it("exposes sanitized account quota with loopback SSRF guard and proto3 zero handling", async () => {
+    // 1) Strict loopback-only validation blocks SSRF hosts and malformed endpoints
+    assert.equal(validateLoopbackOrigin("127.0.0.1:55636"), "http://127.0.0.1:55636");
+    assert.equal(validateLoopbackOrigin("localhost:55636"), "http://localhost:55636");
+    assert.equal(validateLoopbackOrigin("[::1]:55636"), "http://[::1]:55636");
+    assert.equal(validateLoopbackOrigin("evil.com:80"), null);
+    assert.equal(validateLoopbackOrigin("127.0.0.1:55636/path"), null);
+    assert.equal(validateLoopbackOrigin("user@127.0.0.1:55636"), null);
+    assert.equal(validateLoopbackOrigin("127.0.0.1:99999"), null);
+    assert.equal(validateLoopbackOrigin("169.254.169.254:80"), null);
+
+    // 2) Email masking keeps identity recognizable without leaking full PII
+    assert.equal(maskEmailAddress("alcuin.ch@gmail.com"), "al***@g***.com");
+    assert.equal(maskEmailAddress("a@b.io"), "a*@b***.io");
+    assert.equal(maskEmailAddress("invalid"), undefined);
+
+    // 3) Proto3 JSON omits remainingFraction: 0 — ensure depleted buckets are never misread as 100%
+    const parsedLs = parseQuotaSummaryPayload(
+      {
+        response: {
+          groups: [
+            {
+              displayName: "Gemini Models",
+              buckets: [
+                {
+                  bucketId: "gemini-weekly",
+                  displayName: "Weekly Limit Remaining",
+                  window: "weekly",
+                  resetTime: "2026-12-24T03:58:18Z"
+                },
+                {
+                  bucketId: "gemini-5h",
+                  displayName: "Five Hour Limit Remaining",
+                  window: "5h",
+                  remainingFraction: 0.42,
+                  resetTime: "2026-12-19T11:51:11Z"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "desktop_ls",
+      { planName: "Pro", maskedEmail: "al***@g***.com" }
+    );
+    assert.ok(parsedLs);
+    assert.equal(parsedLs.groups.length, 1);
+    assert.equal(parsedLs.groups[0].id, "gemini");
+    assert.equal(parsedLs.groups[0].buckets[0].remainingFraction, 0);
+    assert.equal(parsedLs.groups[0].buckets[1].remainingFraction, 0.42);
+
+    // 4) Normalizes agy CLI snake_case JSON schema cleanly
+    const parsedCli = parseQuotaSummaryPayload(
+      {
+        command: {
+          name: "usage",
+          data: {
+            groups: [
+              {
+                name: "Claude and GPT models",
+                buckets: [
+                  { id: "3p-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.54, reset_time: "2026-12-22T08:03:51Z" },
+                  { id: "3p-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 1 }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "agy_cli"
+    );
+    assert.ok(parsedCli);
+    assert.equal(parsedCli.groups[0].id, "third_party");
+    assert.equal(parsedCli.groups[0].buckets[0].remainingFraction, 0.54);
+    assert.equal(parsedCli.groups[0].buckets[1].remainingFraction, 1);
+
+    // 5) Authenticated RPC returns minimized demo quota without raw credentials
+    const unauth = await fetch(`${baseUrl}/agy.remote.v1.RemoteControlService/GetAccountQuota`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}"
+    });
+    assert.equal(unauth.status, 401);
+
+    const res = await fetch(`${baseUrl}/agy.remote.v1.RemoteControlService/GetAccountQuota`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({ forceRefresh: true })
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { quota: { source: string; planName?: string; maskedEmail?: string; groups: Array<{ id: string; buckets: Array<{ window: string; remainingFraction: number }> }> } };
+    assert.ok(body.quota);
+    assert.equal(body.quota.source, "demo");
+    assert.equal(body.quota.planName, "Pro");
+    assert.ok(!("email" in body.quota));
+    assert.ok(!("csrfToken" in body.quota));
+    assert.ok(body.quota.groups.length >= 2);
+    assert.ok(body.quota.groups[0].buckets.some((b) => b.window === "weekly"));
+    assert.ok(body.quota.groups[0].buckets.some((b) => b.window === "5h"));
   });
 });

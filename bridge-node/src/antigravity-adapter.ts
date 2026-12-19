@@ -1,13 +1,16 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type {
+  AccountQuotaSummary,
   ApprovalDecision,
   ContextReference,
   Conversation,
   MessageAttachmentPayload,
+  QuotaBucket,
+  QuotaGroup,
   RunState,
   StepChecklistItem
 } from "./types.ts";
@@ -156,6 +159,10 @@ export class AntigravityAdapter {
   private resolvedAgyBin: string | null = null;
   private lsEndpointHealthy = false;
   private lsEndpointFailureCount = 0;
+  private cachedQuota: AccountQuotaSummary | null = null;
+  private quotaLastAttemptAtMs = 0;
+  private quotaBackoffUntilMs = 0;
+  private quotaInFlight: Promise<AccountQuotaSummary | null> | null = null;
 
   constructor(store: EventStore, workspace: WorkspaceEngine, opts: AntigravityAdapterOptions = {}) {
     this.store = store;
@@ -247,6 +254,189 @@ export class AntigravityAdapter {
 
   public isDesktopLsEndpointReady(): boolean {
     return this.lsEndpointHealthy && Boolean(this.getDesktopLsCredentials());
+  }
+
+  /**
+   * Fetches account quota (weekly & 5-hour windows per model group) with strict security hygiene:
+   *  - Primary: loopback-only Desktop Language Server RPC (`RetrieveUserQuotaSummary` + minimized `GetUserStatus`) ~2-40ms.
+   *  - Fallback: official `agy usage --json` via shell-free `execFile` with timeout & buffer caps.
+   *  - Privacy: strips raw email, tokens, CSRF secrets, and unrelated user/model metadata; only emits allowlisted fields.
+   *  - Resilience: singleflight deduplication, 45s TTL cache, 5s force-refresh cooldown, and stale-on-error fallback.
+   */
+  public async getAccountQuota(forceRefresh = false): Promise<AccountQuotaSummary | null> {
+    if (this.demoMode) {
+      return buildDemoAccountQuota();
+    }
+
+    const now = Date.now();
+    const CACHE_TTL_MS = 45_000;
+    const FORCE_COOLDOWN_MS = 5_000;
+    if (this.cachedQuota) {
+      const ageMs = now - this.cachedQuota.fetchedAtMs;
+      if (!forceRefresh && ageMs < CACHE_TTL_MS) {
+        return this.cachedQuota;
+      }
+      if (forceRefresh && now - this.quotaLastAttemptAtMs < FORCE_COOLDOWN_MS) {
+        return this.cachedQuota;
+      }
+    }
+
+    if (!forceRefresh && now < this.quotaBackoffUntilMs) {
+      return this.cachedQuota ? { ...this.cachedQuota, stale: true } : null;
+    }
+
+    if (this.quotaInFlight) {
+      return await this.quotaInFlight;
+    }
+
+    this.quotaLastAttemptAtMs = now;
+    const task = this.fetchAccountQuotaFresh()
+      .then((fresh) => {
+        if (fresh) {
+          this.cachedQuota = fresh;
+          this.quotaBackoffUntilMs = 0;
+          return fresh;
+        }
+        this.quotaBackoffUntilMs = Date.now() + 20_000;
+        return this.cachedQuota ? { ...this.cachedQuota, stale: true } : null;
+      })
+      .catch(() => {
+        this.quotaBackoffUntilMs = Date.now() + 20_000;
+        return this.cachedQuota ? { ...this.cachedQuota, stale: true } : null;
+      })
+      .finally(() => {
+        this.quotaInFlight = null;
+      });
+
+    this.quotaInFlight = task;
+    return await task;
+  }
+
+  private async fetchAccountQuotaFresh(): Promise<AccountQuotaSummary | null> {
+    const lsCreds = this.getDesktopLsCredentials();
+    if (lsCreds) {
+      const origin = validateLoopbackOrigin(lsCreds.address);
+      if (origin) {
+        try {
+          const fromLs = await this.fetchQuotaFromDesktopLs(origin, lsCreds.csrfToken);
+          if (fromLs) {
+            this.lsEndpointHealthy = true;
+            this.lsEndpointFailureCount = 0;
+            return fromLs;
+          }
+        } catch (err) {
+          if (err && typeof err === "object" && "status" in err) {
+            const st = Number((err as { status?: unknown }).status);
+            if (st === 401 || st === 403) {
+              this.invalidateDesktopLsCredentials();
+            }
+          }
+        }
+      }
+    }
+    return await this.fetchQuotaFromAgyCli();
+  }
+
+  private async fetchQuotaFromDesktopLs(origin: string, csrfToken: string): Promise<AccountQuotaSummary | null> {
+    const headers = {
+      "Content-Type": "application/json",
+      "Connect-Protocol-Version": "1",
+      "x-codeium-csrf-token": csrfToken
+    };
+
+    const quotaReq = fetch(`${origin}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`, {
+      method: "POST",
+      headers,
+      body: "{}",
+      redirect: "error",
+      signal: AbortSignal.timeout(4_000)
+    });
+
+    const userStatusReq = fetch(`${origin}/exa.language_server_pb.LanguageServerService/GetUserStatus`, {
+      method: "POST",
+      headers,
+      body: "{}",
+      redirect: "error",
+      signal: AbortSignal.timeout(2_500)
+    }).catch(() => null);
+
+    const quotaRes = await quotaReq;
+    if (quotaRes.status === 401 || quotaRes.status === 403) {
+      const err = new Error("LS unauthorized") as Error & { status?: number };
+      err.status = quotaRes.status;
+      throw err;
+    }
+    if (!quotaRes.ok) return null;
+
+    const rawQuota = (await quotaRes.json()) as Record<string, unknown>;
+    let planName: string | undefined;
+    let accountName: string | undefined;
+    let maskedEmail: string | undefined;
+
+    const userRes = await userStatusReq;
+    if (userRes && userRes.ok) {
+      try {
+        const rawUser = (await userRes.json()) as {
+          userStatus?: {
+            name?: unknown;
+            email?: unknown;
+            planStatus?: { planInfo?: { planName?: unknown } };
+          };
+        };
+        const u = rawUser.userStatus;
+        if (typeof u?.planStatus?.planInfo?.planName === "string" && u.planStatus.planInfo.planName.trim()) {
+          planName = u.planStatus.planInfo.planName.trim().slice(0, 32);
+        }
+        if (typeof u?.name === "string" && u.name.trim()) {
+          accountName = u.name.trim().slice(0, 64);
+        }
+        if (typeof u?.email === "string" && u.email.includes("@")) {
+          maskedEmail = maskEmailAddress(u.email);
+        }
+      } catch {
+        // Non-fatal: quota rings still work without account display metadata
+      }
+    }
+
+    const parsed = parseQuotaSummaryPayload(rawQuota, "desktop_ls", {
+      planName,
+      accountName,
+      maskedEmail
+    });
+    return parsed && parsed.groups.length > 0 ? parsed : null;
+  }
+
+  private async fetchQuotaFromAgyCli(): Promise<AccountQuotaSummary | null> {
+    const bin = this.resolveAgyBinary();
+    return await new Promise((resolve) => {
+      execFile(
+        bin,
+        ["usage", "--json"],
+        {
+          timeout: 12_000,
+          maxBuffer: 256 * 1024,
+          shell: false,
+          env: { ...process.env }
+        },
+        (err, stdout) => {
+          if (err || !stdout) {
+            resolve(null);
+            return;
+          }
+          try {
+            const json = JSON.parse(stdout) as Record<string, unknown>;
+            const parsed = parseQuotaSummaryPayload(json, "agy_cli", {
+              planName: this.cachedQuota?.planName,
+              accountName: this.cachedQuota?.accountName,
+              maskedEmail: this.cachedQuota?.maskedEmail
+            });
+            resolve(parsed && parsed.groups.length > 0 ? parsed : null);
+          } catch {
+            resolve(null);
+          }
+        }
+      );
+    });
   }
 
   private invalidateDesktopLsCredentials(): void {
@@ -3493,4 +3683,185 @@ function inferToolCategory(name: string): "read" | "edit" | "command" | "search"
   if (n.includes("search") || n.includes("grep") || n.includes("find")) return "search";
   if (n.includes("mcp")) return "mcp";
   return "agent";
+}
+
+/**
+ * Strictly validates that a local Language Server endpoint points to loopback only
+ * (127.0.0.1, localhost, or [::1]) with a valid TCP port and no path/userinfo/query.
+ */
+export function validateLoopbackOrigin(address: string): string | null {
+  const trimmed = String(address || "").trim();
+  const match = /^(localhost|127\.0\.0\.1|\[::1\]):(\d{1,5})$/i.exec(trimmed);
+  if (!match) return null;
+  const host = match[1].toLowerCase();
+  const port = parseInt(match[2], 10);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return `http://${host}:${port}`;
+}
+
+export function maskEmailAddress(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  const atIdx = trimmed.indexOf("@");
+  if (atIdx <= 0 || atIdx === trimmed.length - 1) return undefined;
+  const local = trimmed.slice(0, atIdx);
+  const domain = trimmed.slice(atIdx + 1);
+  const dotIdx = domain.lastIndexOf(".");
+  if (dotIdx <= 0 || dotIdx === domain.length - 1) {
+    return `${local[0]}***@***`;
+  }
+  const domainName = domain.slice(0, dotIdx);
+  const tld = domain.slice(dotIdx);
+  const maskedLocal = local.length <= 2 ? `${local[0]}*` : `${local.slice(0, 2)}***`;
+  const maskedDomain = `${domainName[0]}***`;
+  return `${maskedLocal}@${maskedDomain}${tld}`;
+}
+
+function normalizeQuotaBucket(raw: unknown, fallbackId: string): QuotaBucket | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const id = String(obj.bucketId || obj.id || fallbackId).slice(0, 64);
+  const name = String(obj.displayName || obj.name || id).slice(0, 80);
+  const rawWindow = String(obj.window || "").trim();
+  const window = rawWindow || (id.toLowerCase().includes("week") ? "weekly" : (id.toLowerCase().includes("5h") ? "5h" : "unknown"));
+  const description = typeof obj.description === "string" && obj.description.trim()
+    ? obj.description.trim().slice(0, 240)
+    : undefined;
+  const resetTimeRaw = typeof obj.resetTime === "string"
+    ? obj.resetTime
+    : (typeof obj.reset_time === "string" ? obj.reset_time : undefined);
+  const resetTime = resetTimeRaw && !Number.isNaN(Date.parse(resetTimeRaw)) ? resetTimeRaw : undefined;
+
+  const rawFraction = typeof obj.remainingFraction === "number"
+    ? obj.remainingFraction
+    : (typeof obj.remaining_fraction === "number" ? obj.remaining_fraction : undefined);
+
+  let remainingFraction: number;
+  if (typeof rawFraction === "number" && Number.isFinite(rawFraction)) {
+    remainingFraction = Math.max(0, Math.min(1, rawFraction));
+  } else {
+    // Proto3 JSON omits default zero values: if remainingFraction is absent alongside a resetTime
+    // or depletion phrasing, treat the bucket as exhausted (0) rather than falsely showing 100%.
+    const descLower = (description || "").toLowerCase();
+    const looksDepleted = Boolean(resetTime)
+      || descLower.includes("exhaust")
+      || descLower.includes("used")
+      || descLower.includes("limit reached")
+      || descLower.includes("refresh in");
+    remainingFraction = looksDepleted ? 0 : 1;
+  }
+
+  return { id, name, description, window, remainingFraction, resetTime };
+}
+
+export function parseQuotaSummaryPayload(
+  raw: Record<string, unknown>,
+  source: "desktop_ls" | "agy_cli",
+  meta: { planName?: string; accountName?: string; maskedEmail?: string } = {}
+): AccountQuotaSummary | null {
+  let root: Record<string, unknown> | undefined;
+  if (raw.response && typeof raw.response === "object") {
+    root = raw.response as Record<string, unknown>;
+  } else if (raw.command && typeof raw.command === "object") {
+    const cmd = raw.command as Record<string, unknown>;
+    if (cmd.data && typeof cmd.data === "object") {
+      root = cmd.data as Record<string, unknown>;
+    }
+  } else if (Array.isArray(raw.groups)) {
+    root = raw;
+  }
+  if (!root || !Array.isArray(root.groups)) return null;
+
+  const groups: QuotaGroup[] = [];
+  for (let i = 0; i < root.groups.length; i++) {
+    const g = root.groups[i] as Record<string, unknown> | undefined;
+    if (!g || typeof g !== "object") continue;
+    const rawBuckets = Array.isArray(g.buckets) ? g.buckets : [];
+    const buckets: QuotaBucket[] = [];
+    for (let j = 0; j < rawBuckets.length; j++) {
+      const normalized = normalizeQuotaBucket(rawBuckets[j], `group_${i}_bucket_${j}`);
+      if (normalized) buckets.push(normalized);
+    }
+    if (buckets.length === 0) continue;
+
+    const name = String(g.displayName || g.name || `Models ${i + 1}`).slice(0, 80);
+    const id = name.toLowerCase().includes("gemini")
+      ? "gemini"
+      : (name.toLowerCase().includes("claude") || name.toLowerCase().includes("gpt") ? "third_party" : `group_${i}`);
+    const description = typeof g.description === "string" && g.description.trim()
+      ? g.description.trim().slice(0, 280)
+      : undefined;
+    groups.push({ id, name, description, buckets });
+  }
+
+  if (groups.length === 0) return null;
+  const description = typeof root.description === "string" && root.description.trim()
+    ? root.description.trim().slice(0, 600)
+    : undefined;
+
+  return {
+    planName: meta.planName,
+    accountName: meta.accountName,
+    maskedEmail: meta.maskedEmail,
+    description,
+    source,
+    fetchedAtMs: Date.now(),
+    stale: false,
+    groups
+  };
+}
+
+function buildDemoAccountQuota(): AccountQuotaSummary {
+  const now = Date.now();
+  return {
+    planName: "Pro",
+    accountName: "Demo Developer",
+    maskedEmail: "de***@e***.com",
+    description: "演示模式配额数据：每个模型组共享周额度与 5 小时滚动额度。",
+    source: "demo",
+    fetchedAtMs: now,
+    stale: false,
+    groups: [
+      {
+        id: "gemini",
+        name: "Gemini Models",
+        description: "Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen",
+        buckets: [
+          {
+            id: "gemini-weekly",
+            name: "Weekly Limit Remaining",
+            window: "weekly",
+            remainingFraction: 0.34,
+            resetTime: new Date(now + (4 * 86400 + 17 * 3600) * 1000).toISOString()
+          },
+          {
+            id: "gemini-5h",
+            name: "Five Hour Limit Remaining",
+            window: "5h",
+            remainingFraction: 0.29,
+            resetTime: new Date(now + (1 * 3600 + 42 * 60) * 1000).toISOString()
+          }
+        ]
+      },
+      {
+        id: "third_party",
+        name: "Claude and GPT models",
+        description: "Claude Opus 5.5, Claude Sonnet 5.5",
+        buckets: [
+          {
+            id: "3p-weekly",
+            name: "Weekly Limit Remaining",
+            window: "weekly",
+            remainingFraction: 0.62,
+            resetTime: new Date(now + (2 * 86400 + 21 * 3600) * 1000).toISOString()
+          },
+          {
+            id: "3p-5h",
+            name: "Five Hour Limit Remaining",
+            window: "5h",
+            remainingFraction: 1
+          }
+        ]
+      }
+    ]
+  };
 }

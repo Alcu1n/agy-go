@@ -212,3 +212,32 @@ export interface PairingQRPayload {
   relayChannelId?: string;
   hostX25519PubKey: string;
 }
+
+export type QuotaSource = "desktop_ls" | "agy_cli" | "demo";
+
+export interface QuotaBucket {
+  id: string;
+  name: string;
+  description?: string;
+  window: "weekly" | "5h" | string;
+  remainingFraction: number;
+  resetTime?: string;
+}
+
+export interface QuotaGroup {
+  id: string;
+  name: string;
+  description?: string;
+  buckets: QuotaBucket[];
+}
+
+export interface AccountQuotaSummary {
+  planName?: string;
+  accountName?: string;
+  maskedEmail?: string;
+  description?: string;
+  source: QuotaSource;
+  fetchedAtMs: number;
+  stale: boolean;
+  groups: QuotaGroup[];
+}
