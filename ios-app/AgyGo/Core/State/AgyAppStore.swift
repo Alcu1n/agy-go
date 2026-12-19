@@ -81,23 +81,39 @@ public enum ChatTurnReducer {
         }
 
         switch evt.payload {
-        case let .userMessage(clientMsgId, text, refs):
+        case let .userMessage(clientMsgId, text, refs, attachments):
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if let idx = turns.firstIndex(where: { $0.id == clientMsgId || $0.id == "user_\(evt.turnId)" }) {
                 turns[idx].isPendingOutbox = false
+                if !attachments.isEmpty {
+                    let existingIds = Set(turns[idx].attachments.map(\.id))
+                    let fresh = attachments.filter { !existingIds.contains($0.id) }
+                    if !fresh.isEmpty { turns[idx].attachments.append(contentsOf: fresh) }
+                }
                 return
             }
-            // Deduplicate immediate echo when mobile outbox & desktop transcript meet within 25s
+            // Deduplicate immediate echo when mobile outbox / PreInvocation hook & desktop transcript meet within 25s
             if let last = turns.indices.last,
                turns[last].role == .user,
                turns[last].userText.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed,
                abs(evt.timestampMs - turns[last].timestampMs) < 25_000 {
                 turns[last].isPendingOutbox = false
+                if !attachments.isEmpty {
+                    let existingPaths = Set(turns[last].attachments.compactMap(\.path))
+                    let existingIds = Set(turns[last].attachments.map(\.id))
+                    let fresh = attachments.filter { att in
+                        if existingIds.contains(att.id) { return false }
+                        if let p = att.path, existingPaths.contains(p) { return false }
+                        return true
+                    }
+                    if !fresh.isEmpty { turns[last].attachments.append(contentsOf: fresh) }
+                }
                 return
             }
             var turn = ChatTurn(id: clientMsgId.isEmpty ? "user_\(evt.sequence)" : clientMsgId, role: .user, timestampMs: evt.timestampMs)
             turn.userText = text
             turn.references = refs
+            turn.attachments = attachments
             turns.append(turn)
 
         case let .thinkingDelta(delta, completed):
@@ -424,6 +440,7 @@ public final class AgyAppStore {
     public var availableModels: [String] = ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Gemini Helium"]
     public var slashCommands: [SlashCommandItem] = []
     public var contextReferences: [ContextReference] = []
+    public var pendingAttachments: [PendingImageAttachment] = []
     public var composerText: String = ""
     public var pendingOutboxCount: Int = 0
     public var expandedProjectIds: Set<String> = []
@@ -1058,7 +1075,12 @@ public final class AgyAppStore {
     }
 
     @discardableResult
-    public func createConversation(in projectId: String? = nil, title: String = "新对话", initialPrompt: String = "") async -> ConversationItem? {
+    public func createConversation(
+        in projectId: String? = nil,
+        title: String = "新对话",
+        initialPrompt: String = "",
+        attachments: [PendingImageAttachment] = []
+    ) async -> ConversationItem? {
         guard let host = activeHost, let baseURL = transport.activeBaseURL else { return nil }
         let targetProjectId = projectId ?? activeProjectId ?? projects.first?.id ?? "outside-of-project"
         activeProjectId = targetProjectId
@@ -1067,15 +1089,24 @@ public final class AgyAppStore {
         let session = transport.makePinnedSession(for: host)
         struct CreateResp: Decodable { let conversation: ConversationItem }
         do {
+            var body: [String: Any] = [
+                "projectId": targetProjectId,
+                "title": title,
+                "model": selectedModel,
+                "effort": selectedEffort,
+                "initialPrompt": initialPrompt
+            ]
+            if !attachments.isEmpty {
+                body["attachments"] = attachments.map { [
+                    "id": $0.id,
+                    "fileName": $0.fileName,
+                    "mimeType": $0.mimeType,
+                    "dataBase64": $0.dataBase64
+                ] }
+            }
             let resp: CreateResp = try await api.rpc(
                 method: "CreateConversation",
-                body: [
-                    "projectId": targetProjectId,
-                    "title": title,
-                    "model": selectedModel,
-                    "effort": selectedEffort,
-                    "initialPrompt": initialPrompt
-                ],
+                body: body,
                 host: host,
                 baseURL: baseURL,
                 usingRelay: transport.usingE2EERelay,
@@ -1508,9 +1539,59 @@ public final class AgyAppStore {
 
     // MARK: - User Actions
 
+    public func addPendingImage(data: Data, suggestedName: String? = nil) {
+        let processed = Self.compressImageForTransfer(data)
+        let id = "img_\(UUID().uuidString.prefix(8).lowercased())"
+        let ext = processed.mimeType == "image/png" ? "png" : "jpg"
+        let fileName = suggestedName ?? "photo_\(Int(Date().timeIntervalSince1970))_\(id.suffix(4)).\(ext)"
+        let item = PendingImageAttachment(
+            id: id,
+            fileName: fileName,
+            mimeType: processed.mimeType,
+            dataBase64: processed.data.base64EncodedString()
+        )
+        pendingAttachments.append(item)
+        AgyHaptics.lightTap()
+    }
+
+    public func removePendingAttachment(id: String) {
+        pendingAttachments.removeAll { $0.id == id }
+    }
+
+    private nonisolated static func compressImageForTransfer(_ rawData: Data) -> (data: Data, mimeType: String) {
+        guard let img = UIImage(data: rawData) else {
+            return (rawData, "image/jpeg")
+        }
+        let maxEdge: CGFloat = 1920
+        let size = img.size
+        let longest = max(size.width, size.height)
+        let targetImg: UIImage
+        if longest > maxEdge, longest > 0 {
+            let scale = maxEdge / longest
+            let newSize = CGSize(width: floor(size.width * scale), height: floor(size.height * scale))
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1.0
+            let renderer = UIGraphicsImageRenderer(size: newSize, format: format)
+            targetImg = renderer.image { _ in
+                img.draw(in: CGRect(origin: .zero, size: newSize))
+            }
+        } else {
+            targetImg = img
+        }
+        let isPngHeader = rawData.count >= 4 && rawData[0] == 0x89 && rawData[1] == 0x50
+        if isPngHeader && rawData.count < 800_000 && longest <= maxEdge {
+            return (rawData, "image/png")
+        }
+        if let jpeg = targetImg.jpegData(compressionQuality: 0.84) {
+            return (jpeg, "image/jpeg")
+        }
+        return (rawData, "image/jpeg")
+    }
+
     public func sendCurrentPrompt() async {
         let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        let attached = pendingAttachments
+        guard !trimmed.isEmpty || !attached.isEmpty else { return }
 
         // Draft mode: atomically create & launch the conversation directly inside the target Desktop
         // Antigravity project folder via ConversationService.CreateConversation(projectId, prompt)!
@@ -1519,11 +1600,12 @@ public final class AgyAppStore {
             let refPrefix = refs.isEmpty
                 ? ""
                 : "参考上下文：\n" + refs.map { "- \($0.displayLabel) (\($0.value))" }.joined(separator: "\n") + "\n\n"
-            let fullPrompt = "\(refPrefix)\(trimmed)"
-            let draftTitle = String(trimmed.prefix(34))
+            let fullPrompt = trimmed.isEmpty ? "" : "\(refPrefix)\(trimmed)"
+            let draftTitle = trimmed.isEmpty ? "图片对话" : String(trimmed.prefix(34))
 
             composerText = ""
             contextReferences = []
+            pendingAttachments = []
             bannerError = nil
             lastLocalPromptSentAt = Date()
             activeRunState = .running
@@ -1534,20 +1616,24 @@ public final class AgyAppStore {
             var optimistic = ChatTurn(id: "draft_\(UUID().uuidString.lowercased())", role: .user, timestampMs: Int64(Date().timeIntervalSince1970 * 1000))
             optimistic.userText = fullPrompt
             optimistic.references = refs
+            optimistic.localPreviewImages = attached
             turns = [optimistic]
 
-            if let created = await createConversation(in: activeProjectId, title: draftTitle, initialPrompt: fullPrompt) {
+            if let created = await createConversation(in: activeProjectId, title: draftTitle, initialPrompt: fullPrompt, attachments: attached) {
                 if turns.isEmpty {
                     turns = [optimistic]
+                } else if !attached.isEmpty, let firstUserIdx = turns.firstIndex(where: { $0.role == .user }), turns[firstUserIdx].localPreviewImages.isEmpty {
+                    turns[firstUserIdx].localPreviewImages = attached
                 }
                 if activeRunState == .idle && created.runState == .running {
                     activeRunState = .running
                 }
                 return
             } else {
-                // Restore composer text if creation failed (e.g. offline)
+                // Restore composer text & attachments if creation failed (e.g. offline)
                 composerText = trimmed
                 contextReferences = refs
+                pendingAttachments = attached
                 activeRunState = .idle
                 activeRunStartedAt = nil
                 turns = []
@@ -1561,6 +1647,7 @@ public final class AgyAppStore {
         let refs = contextReferences
         composerText = ""
         contextReferences = []
+        pendingAttachments = []
         bannerError = nil
         AgyHaptics.mediumTap()
 
@@ -1572,7 +1659,7 @@ public final class AgyAppStore {
         if let idx = conversations.firstIndex(where: { $0.id == convId }) {
             conversations[idx].runState = .running
             if conversations[idx].title == "新对话" {
-                conversations[idx].title = String(trimmed.prefix(34))
+                conversations[idx].title = trimmed.isEmpty ? "图片对话" : String(trimmed.prefix(34))
             }
         }
 
@@ -1582,11 +1669,13 @@ public final class AgyAppStore {
             conversationId: convId,
             text: trimmed,
             references: refs,
+            attachments: attached,
             createdAtMs: Int64(Date().timeIntervalSince1970 * 1000)
         )
         var optimistic = ChatTurn(id: clientMsgId, role: .user, timestampMs: draft.createdAtMs)
         optimistic.userText = trimmed
         optimistic.references = refs
+        optimistic.localPreviewImages = attached
         optimistic.isPendingOutbox = true
         turns.append(optimistic)
 
@@ -1616,16 +1705,26 @@ public final class AgyAppStore {
                     "value": $0.value,
                     "displayLabel": $0.displayLabel
                 ] }
+                let attDicts = draft.attachments.map { [
+                    "id": $0.id,
+                    "fileName": $0.fileName,
+                    "mimeType": $0.mimeType,
+                    "dataBase64": $0.dataBase64
+                ] }
+                var body: [String: Any] = [
+                    "conversationId": draft.conversationId,
+                    "clientMsgId": draft.clientMsgId,
+                    "text": draft.text,
+                    "model": selectedModel,
+                    "effort": selectedEffort,
+                    "references": refDicts
+                ]
+                if !attDicts.isEmpty {
+                    body["attachments"] = attDicts
+                }
                 let resp: SendResp = try await api.rpc(
                     method: "SendPrompt",
-                    body: [
-                        "conversationId": draft.conversationId,
-                        "clientMsgId": draft.clientMsgId,
-                        "text": draft.text,
-                        "model": selectedModel,
-                        "effort": selectedEffort,
-                        "references": refDicts
-                    ],
+                    body: body,
                     host: host,
                     baseURL: baseURL,
                     usingRelay: transport.usingE2EERelay,
@@ -2029,6 +2128,27 @@ public final class AgyAppStore {
             usingRelay: transport.usingE2EERelay,
             session: session
         )
+    }
+
+    private let chatImageCache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 48
+        return c
+    }()
+
+    /// Loads & caches a chat image attachment (from desktop `.user_uploaded/` or mobile `attachments/`)
+    /// over the active authenticated transport (LAN SPKI / Tailscale / E2EE Relay).
+    public func loadChatAttachmentImage(path: String) async -> UIImage? {
+        let key = path as NSString
+        if let cached = chatImageCache.object(forKey: key) {
+            return cached
+        }
+        guard let (data, _) = try? await fetchRawFileData(path: path),
+              let image = UIImage(data: data) else {
+            return nil
+        }
+        chatImageCache.setObject(image, forKey: key)
+        return image
     }
 
     /// Fetches raw file bytes + MIME type through the active Multipath transport (supports LAN SPKI & embedded TailscaleKit).

@@ -501,8 +501,40 @@ public struct AgentEventEnvelope: Identifiable, Codable, Sendable {
     public let payload: AgentEventPayload
 }
 
+public struct MessageAttachment: Identifiable, Codable, Hashable, Sendable {
+    public let id: String
+    public let fileName: String
+    public let mimeType: String
+    public let path: String?
+
+    public init(id: String, fileName: String, mimeType: String, path: String? = nil) {
+        self.id = id
+        self.fileName = fileName
+        self.mimeType = mimeType
+        self.path = path
+    }
+}
+
+public struct PendingImageAttachment: Identifiable, Codable, Equatable, Sendable {
+    public let id: String
+    public let fileName: String
+    public let mimeType: String
+    public let dataBase64: String
+
+    public init(id: String = UUID().uuidString.lowercased(), fileName: String, mimeType: String, dataBase64: String) {
+        self.id = id
+        self.fileName = fileName
+        self.mimeType = mimeType
+        self.dataBase64 = dataBase64
+    }
+
+    public var rawData: Data? {
+        Data(base64Encoded: dataBase64)
+    }
+}
+
 public enum AgentEventPayload: Codable, Sendable {
-    case userMessage(clientMsgId: String, text: String, references: [ContextReference])
+    case userMessage(clientMsgId: String, text: String, references: [ContextReference], attachments: [MessageAttachment] = [])
     case thinkingDelta(delta: String, completed: Bool)
     case textDelta(delta: String, completed: Bool)
     case toolCall(ToolCallRecord)
@@ -519,7 +551,7 @@ public enum AgentEventPayload: Codable, Sendable {
     case unknown
 
     private enum CodingKeys: String, CodingKey {
-        case type, clientMsgId, text, references, delta, completed, toolCall, approval
+        case type, clientMsgId, text, references, attachments, delta, completed, toolCall, approval
         case approvalId, decision, reason, question, questionId, selectedOptionIds, customText
         case subagent, artifact, projectId, filesChanged, insertions, deletions, state, focus, errorMessage
         case steps, kind, title, message, pendingPrompt, conversationId
@@ -533,7 +565,8 @@ public enum AgentEventPayload: Codable, Sendable {
             self = .userMessage(
                 clientMsgId: try c.decodeIfPresent(String.self, forKey: .clientMsgId) ?? "",
                 text: try c.decodeIfPresent(String.self, forKey: .text) ?? "",
-                references: try c.decodeIfPresent([ContextReference].self, forKey: .references) ?? []
+                references: try c.decodeIfPresent([ContextReference].self, forKey: .references) ?? [],
+                attachments: try c.decodeIfPresent([MessageAttachment].self, forKey: .attachments) ?? []
             )
         case "thinkingDelta":
             self = .thinkingDelta(
@@ -598,11 +631,14 @@ public enum AgentEventPayload: Codable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         switch self {
-        case let .userMessage(clientMsgId, text, references):
+        case let .userMessage(clientMsgId, text, references, attachments):
             try c.encode("userMessage", forKey: .type)
             try c.encode(clientMsgId, forKey: .clientMsgId)
             try c.encode(text, forKey: .text)
             try c.encode(references, forKey: .references)
+            if !attachments.isEmpty {
+                try c.encode(attachments, forKey: .attachments)
+            }
         case let .thinkingDelta(delta, completed):
             try c.encode("thinkingDelta", forKey: .type)
             try c.encode(delta, forKey: .delta)
@@ -700,6 +736,12 @@ public struct ChatTurn: Identifiable, Equatable, Sendable {
     public var references: [ContextReference] = [] {
         didSet { revision &+= 1 }
     }
+    public var attachments: [MessageAttachment] = [] {
+        didSet { revision &+= 1 }
+    }
+    public var localPreviewImages: [PendingImageAttachment] = [] {
+        didSet { revision &+= 1 }
+    }
     /// Chronological ordered blocks matching Desktop Antigravity's exact flow.
     public var segments: [AssistantSegment] = [] {
         didSet { revision &+= 1 }
@@ -760,7 +802,38 @@ public struct OutboxDraft: Identifiable, Codable, Sendable {
     public let conversationId: String
     public let text: String
     public let references: [ContextReference]
+    public let attachments: [PendingImageAttachment]
     public let createdAtMs: Int64
+
+    public init(
+        clientMsgId: String,
+        conversationId: String,
+        text: String,
+        references: [ContextReference],
+        attachments: [PendingImageAttachment] = [],
+        createdAtMs: Int64
+    ) {
+        self.clientMsgId = clientMsgId
+        self.conversationId = conversationId
+        self.text = text
+        self.references = references
+        self.attachments = attachments
+        self.createdAtMs = createdAtMs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case clientMsgId, conversationId, text, references, attachments, createdAtMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        clientMsgId = try c.decode(String.self, forKey: .clientMsgId)
+        conversationId = try c.decode(String.self, forKey: .conversationId)
+        text = try c.decode(String.self, forKey: .text)
+        references = try c.decodeIfPresent([ContextReference].self, forKey: .references) ?? []
+        attachments = try c.decodeIfPresent([PendingImageAttachment].self, forKey: .attachments) ?? []
+        createdAtMs = try c.decode(Int64.self, forKey: .createdAtMs)
+    }
 }
 
 // MARK: - Workspace File Browser & Universal Preview Models

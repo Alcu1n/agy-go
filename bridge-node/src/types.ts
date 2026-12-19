@@ -145,8 +145,15 @@ export interface HostSettings {
   defaultEffort: "low" | "medium" | "high" | "xhigh";
 }
 
+export interface MessageAttachmentPayload {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  path?: string;
+}
+
 export type AgentEventPayload =
-  | { type: "userMessage"; clientMsgId: string; text: string; references: ContextReference[]; attachments?: { id: string; fileName: string; mimeType: string }[] }
+  | { type: "userMessage"; clientMsgId: string; text: string; references: ContextReference[]; attachments?: MessageAttachmentPayload[] }
   | { type: "thinkingDelta"; delta: string; completed: boolean }
   | { type: "textDelta"; delta: string; completed: boolean }
   | { type: "toolCall"; toolCall: ToolCallPayload }

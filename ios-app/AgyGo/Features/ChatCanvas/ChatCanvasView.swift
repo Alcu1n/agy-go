@@ -8,8 +8,9 @@ public struct ChatCanvasView: View {
 
     @State private var isShowingMentionSheet = false
     @State private var isShowingSlashSheet = false
+    @State private var isShowingModelPicker = false
     @State private var slashOverlayDismissedForToken: String?
-    @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var userScrolledUp = false
     @State private var bottomDockHeight: CGFloat = 122
     @FocusState private var isComposerFocused: Bool
@@ -153,9 +154,39 @@ public struct ChatCanvasView: View {
             .ignoresSafeArea(.container, edges: .bottom)
             .allowsHitTesting(false)
 
-            // Bottom floating control stack: Inline `/` Skill Picker + Sticky Approval/Question + Concentric Liquid Glass Composer
+            // Tap-outside dismiss layer for the floating Liquid Glass Model Picker
+            if isShowingModelPicker {
+                Color.black.opacity(0.001)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                            isShowingModelPicker = false
+                        }
+                    }
+            }
+
+            // Bottom floating control stack: Inline `/` Skill Picker + Liquid Glass Model Popover + Sticky Approval/Question + Concentric Liquid Glass Composer
             VStack(spacing: 10) {
-                if let slashQuery = activeSlashQuery {
+                if isShowingModelPicker {
+                    HStack {
+                        Spacer(minLength: 0)
+                        LiquidGlassModelPickerPopover(
+                            models: store.availableModels,
+                            selectedModel: $store.selectedModel,
+                            selectedEffort: $store.selectedEffort,
+                            onDismiss: {
+                                withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                    isShowingModelPicker = false
+                                }
+                            }
+                        )
+                    }
+                    .padding(.horizontal, composerHorizontalPad)
+                    .transition(.asymmetric(
+                        insertion: .scale(scale: 0.92, anchor: .bottomTrailing).combined(with: .opacity),
+                        removal: .scale(scale: 0.94, anchor: .bottomTrailing).combined(with: .opacity)
+                    ))
+                } else if let slashQuery = activeSlashQuery {
                     InlineSlashCommandOverlay(
                         query: slashQuery,
                         commands: store.slashCommands,
@@ -171,13 +202,13 @@ public struct ChatCanvasView: View {
                 }
 
                 VStack(spacing: 10) {
-                    if activeSlashQuery == nil, let approval = store.pendingApproval {
+                    if !isShowingModelPicker && activeSlashQuery == nil, let approval = store.pendingApproval {
                         StickyApprovalCard(approval: approval) { decision, reason in
                             Task { await store.submitApproval(decision: decision, reason: reason) }
                         }
                         .padding(.horizontal, composerHorizontalPad)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
-                    } else if activeSlashQuery == nil, let question = store.pendingQuestion {
+                    } else if !isShowingModelPicker && activeSlashQuery == nil, let question = store.pendingQuestion {
                         QuestionPromptCard(question: question) { selectedIds, customText in
                             Task { await store.answerQuestion(selectedIds: selectedIds, customText: customText) }
                         }
@@ -197,6 +228,7 @@ public struct ChatCanvasView: View {
                     }
                 }
             }
+            .animation(.spring(response: 0.28, dampingFraction: 0.85), value: isShowingModelPicker)
             .animation(.spring(response: 0.30, dampingFraction: 0.86), value: isComposerFocused)
             .animation(.spring(response: 0.30, dampingFraction: 0.86), value: activeSlashQuery != nil)
             .animation(.spring(response: 0.32, dampingFraction: 0.86), value: store.pendingApproval?.approvalId)
@@ -204,6 +236,13 @@ public struct ChatCanvasView: View {
         .onChange(of: store.composerText) { _, newValue in
             if !newValue.contains("/") {
                 slashOverlayDismissedForToken = nil
+            }
+        }
+        .onChange(of: isComposerFocused) { _, focused in
+            if focused && isShowingModelPicker {
+                withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
+                    isShowingModelPicker = false
+                }
             }
         }
         .sheet(isPresented: $isShowingMentionSheet) {
@@ -219,12 +258,17 @@ public struct ChatCanvasView: View {
                 isComposerFocused = true
             }
         }
-        .onChange(of: selectedPhotoItem) { _, newItem in
-            guard newItem != nil else { return }
-            let ref = ContextReference(kind: "file", value: "photo_\(Int(Date().timeIntervalSince1970)).png", displayLabel: "@截图附件")
-            store.contextReferences.append(ref)
-            selectedPhotoItem = nil
-            AgyHaptics.lightTap()
+        .onChange(of: selectedPhotoItems) { _, newItems in
+            guard !newItems.isEmpty else { return }
+            let picked = newItems
+            selectedPhotoItems = []
+            Task {
+                for item in picked {
+                    if let data = try? await item.loadTransferable(type: Data.self), !data.isEmpty {
+                        store.addPendingImage(data: data)
+                    }
+                }
+            }
         }
     }
 
@@ -603,6 +647,51 @@ public struct ChatCanvasView: View {
                 }
             }
 
+            if !store.pendingAttachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(store.pendingAttachments) { item in
+                            ZStack(alignment: .topTrailing) {
+                                Group {
+                                    if let data = item.rawData, let uiImage = UIImage(data: data) {
+                                        Image(uiImage: uiImage)
+                                            .resizable()
+                                            .scaledToFill()
+                                    } else {
+                                        Color.secondary.opacity(0.18)
+                                            .overlay(Image(systemName: "photo").foregroundStyle(.secondary))
+                                    }
+                                }
+                                .frame(width: 58, height: 58)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(AgyTheme.hairline, lineWidth: 0.8)
+                                )
+
+                                Button {
+                                    withAnimation(.snappy(duration: 0.18)) {
+                                        store.removePendingAttachment(id: item.id)
+                                    }
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 18, height: 18)
+                                        .background(.black.opacity(0.62), in: Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .offset(x: 4, y: -4)
+                                .accessibilityLabel("移除图片")
+                            }
+                            .padding(.top, 5)
+                            .padding(.trailing, 4)
+                        }
+                    }
+                    .padding(.horizontal, 4)
+                }
+            }
+
             HStack(alignment: .bottom, spacing: 8) {
                 TextField(
                     "",
@@ -636,8 +725,12 @@ public struct ChatCanvasView: View {
                     .accessibilityLabel("中止生成")
                 } else {
                     let canSend = !store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || !store.pendingAttachments.isEmpty
                     Button {
                         dismissKeyboard()
+                        if isShowingModelPicker {
+                            withAnimation(.snappy(duration: 0.18)) { isShowingModelPicker = false }
+                        }
                         Task { await store.sendCurrentPrompt() }
                     } label: {
                         Image(systemName: "arrow.up")
@@ -657,20 +750,23 @@ public struct ChatCanvasView: View {
                 }
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: isComposerFocused ? 3 : 5) {
                 composerIconButton(systemImage: "at", label: "引用上下文") {
+                    isShowingModelPicker = false
                     isShowingMentionSheet = true
                     AgyHaptics.lightTap()
                 }
                 composerIconButton(systemImage: "slash.circle", label: "Skills 与命令") {
+                    isShowingModelPicker = false
                     isShowingSlashSheet = true
                     AgyHaptics.lightTap()
                 }
-                PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                let hasPendingImages = !store.pendingAttachments.isEmpty
+                PhotosPicker(selection: $selectedPhotoItems, maxSelectionCount: 4, matching: .images) {
                     Image(systemName: "photo")
                         .font(.system(size: 14.5, weight: .medium))
-                        .foregroundStyle(.primary.opacity(0.76))
-                        .frame(width: 32, height: 30)
+                        .foregroundStyle(hasPendingImages ? AgyTheme.accent : Color.primary.opacity(0.76))
+                        .frame(width: 30, height: 30)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("上传图片")
@@ -680,6 +776,7 @@ public struct ChatCanvasView: View {
                     label: "语音输入",
                     tint: store.isRecordingVoice ? AgyTheme.danger : nil
                 ) {
+                    isShowingModelPicker = false
                     store.toggleVoiceDictation()
                 }
 
@@ -688,9 +785,9 @@ public struct ChatCanvasView: View {
                         dismissKeyboard()
                     } label: {
                         Image(systemName: "keyboard.chevron.compact.down")
-                            .font(.system(size: 14.5, weight: .semibold))
+                            .font(.system(size: 13.5, weight: .semibold))
                             .foregroundStyle(AgyTheme.accent)
-                            .frame(width: 34, height: 28)
+                            .frame(width: 30, height: 28)
                             .background(AgyTheme.accent.opacity(0.14), in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -698,57 +795,57 @@ public struct ChatCanvasView: View {
                     .transition(.scale.combined(with: .opacity))
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
 
-                Menu {
-                    Section("模型") {
-                        ForEach(store.availableModels, id: \.self) { model in
-                            Button {
-                                store.selectedModel = model
-                                AgyHaptics.selection()
-                            } label: {
-                                if store.selectedModel == model {
-                                    Label(model, systemImage: "checkmark")
-                                } else {
-                                    Text(model)
-                                }
-                            }
-                        }
+                // Single-line locked Model & Effort pill — never wraps even for Hydrogen + medium!
+                let modelTint = ModelDisplayStyle.accent(for: store.selectedModel)
+                Button {
+                    dismissKeyboard()
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                        isShowingModelPicker.toggle()
                     }
-                    Section("推理深度 (Effort)") {
-                        ForEach(["low", "medium", "high", "xhigh"], id: \.self) { effort in
-                            Button {
-                                store.selectedEffort = effort
-                                AgyHaptics.selection()
-                            } label: {
-                                if store.selectedEffort == effort {
-                                    Label(effort.uppercased(), systemImage: "checkmark")
-                                } else {
-                                    Text(effort.uppercased())
-                                }
-                            }
-                        }
-                    }
+                    AgyHaptics.lightTap()
                 } label: {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4.5) {
                         Circle()
-                            .fill(AgyTheme.accent)
-                            .frame(width: 6, height: 6)
-                        Text(shortModelName(store.selectedModel))
-                            .font(.system(size: 12, weight: .semibold))
+                            .fill(modelTint)
+                            .frame(width: 5.5, height: 5.5)
+                        Text(ModelDisplayStyle.shortModelName(store.selectedModel))
+                            .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(.primary)
-                        Text(store.selectedEffort)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Text(ModelDisplayStyle.shortEffortLabel(store.selectedEffort))
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(AgyTheme.subtleText)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 8.5, weight: .bold))
-                            .foregroundStyle(AgyTheme.subtleText)
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(AgyTheme.subtleText.opacity(0.85))
+                            .rotationEffect(.degrees(isShowingModelPicker ? 180 : 0))
                     }
-                    .padding(.horizontal, 11)
+                    .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(AgyTheme.elevatedSurface, in: Capsule())
-                    .overlay(Capsule().strokeBorder(AgyTheme.hairline, lineWidth: 0.8))
+                    .background(
+                        isShowingModelPicker
+                            ? modelTint.opacity(0.14)
+                            : AgyTheme.elevatedSurface,
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                isShowingModelPicker ? modelTint.opacity(0.45) : AgyTheme.hairline,
+                                lineWidth: 0.85
+                            )
+                    )
+                    .fixedSize(horizontal: true, vertical: false)
                 }
+                .buttonStyle(.plain)
+                .layoutPriority(1)
+                .accessibilityLabel("选择模型与推理深度")
+                .accessibilityValue("\(store.selectedModel)，\(store.selectedEffort)")
             }
             .animation(.snappy(duration: 0.2), value: isComposerFocused)
         }
@@ -762,18 +859,225 @@ public struct ChatCanvasView: View {
             Image(systemName: systemImage)
                 .font(.system(size: 14.5, weight: .medium))
                 .foregroundStyle(tint ?? .primary.opacity(0.76))
-                .frame(width: 32, height: 30)
+                .frame(width: 30, height: 30)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
     }
 
     private func shortModelName(_ name: String) -> String {
-        if name.contains("Neon") { return "Neon" }
-        if name.contains("Carbon") { return "Carbon" }
-        if name.contains("Hydrogen") { return "Hydrogen" }
-        if name.contains("Helium") { return "Helium" }
-        return String(name.prefix(12))
+        ModelDisplayStyle.shortModelName(name)
+    }
+}
+
+// MARK: - Model Display Helpers & Custom Liquid Glass Model/Effort Popover
+
+enum ModelDisplayStyle {
+    static func shortModelName(_ name: String) -> String {
+        if name.localizedCaseInsensitiveContains("Neon") { return "Neon" }
+        if name.localizedCaseInsensitiveContains("Carbon") { return "Carbon" }
+        if name.localizedCaseInsensitiveContains("Hydrogen") { return "Hydrogen" }
+        if name.localizedCaseInsensitiveContains("Helium") { return "Helium" }
+        if name.localizedCaseInsensitiveContains("Opus") { return "Opus" }
+        if name.localizedCaseInsensitiveContains("Sonnet") { return "Sonnet" }
+        let cleaned = name
+            .replacingOccurrences(of: "Gemini ", with: "")
+            .replacingOccurrences(of: "Claude ", with: "")
+            .trimmingCharacters(in: .whitespaces)
+        return String(cleaned.prefix(10))
+    }
+
+    static func shortEffortLabel(_ effort: String) -> String {
+        switch effort.lowercased() {
+        case "medium": return "med"
+        case "low": return "low"
+        case "high": return "high"
+        case "xhigh": return "xhigh"
+        default: return String(effort.prefix(5))
+        }
+    }
+
+    static func effortSegmentTitle(_ effort: String) -> String {
+        switch effort.lowercased() {
+        case "low": return "Low"
+        case "medium": return "Med"
+        case "high": return "High"
+        case "xhigh": return "XHigh"
+        default: return effort.capitalized
+        }
+    }
+
+    static func tierBadge(for name: String) -> String {
+        let lower = name.lowercased()
+        if lower.contains("neon") || lower.contains("opus") { return "Flagship" }
+        if lower.contains("carbon") || lower.contains("sonnet") { return "Balanced" }
+        if lower.contains("hydrogen") { return "Reasoning" }
+        if lower.contains("helium") || lower.contains("flash") { return "Fast" }
+        return "Model"
+    }
+
+    static func accent(for name: String) -> Color {
+        let lower = name.lowercased()
+        if lower.contains("neon") { return AgyTheme.accent }
+        if lower.contains("carbon") { return Color(red: 0.56, green: 0.45, blue: 0.96) }
+        if lower.contains("hydrogen") { return Color(red: 0.92, green: 0.62, blue: 0.22) }
+        if lower.contains("helium") { return Color(red: 0.16, green: 0.72, blue: 0.58) }
+        return AgyTheme.accent
+    }
+}
+
+struct LiquidGlassModelPickerPopover: View {
+    let models: [String]
+    @Binding var selectedModel: String
+    @Binding var selectedEffort: String
+    let onDismiss: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Namespace private var effortThumbNS
+
+    private let efforts = ["low", "medium", "high", "xhigh"]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Compact Model List — refined 12.5pt typography & illuminated focus-dot capsule (zero checkmarks)
+            VStack(spacing: 3) {
+                ForEach(models, id: \.self) { model in
+                    modelRow(model)
+                }
+            }
+
+            Rectangle()
+                .fill(AgyTheme.hairline)
+                .frame(height: 0.6)
+                .padding(.horizontal, 4)
+
+            // Reasoning Effort — sleek 4-stop sliding liquid-glass segmented bar
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("思考深度")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(AgyTheme.subtleText)
+                    Spacer()
+                    Button {
+                        onDismiss()
+                    } label: {
+                        Text("完成")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(ModelDisplayStyle.accent(for: selectedModel))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 4)
+
+                HStack(spacing: 3) {
+                    ForEach(efforts, id: \.self) { effort in
+                        effortSegmentButton(effort)
+                    }
+                }
+                .padding(3)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(AgyTheme.elevatedSurface.opacity(colorScheme == .dark ? 0.52 : 0.65))
+                )
+            }
+        }
+        .padding(10)
+        .frame(width: 262)
+        .agyFloatingGlass(interactive: false, cornerRadius: 22)
+        .shadow(
+            color: .black.opacity(colorScheme == .dark ? 0.44 : 0.14),
+            radius: 22,
+            x: 0,
+            y: 10
+        )
+    }
+
+    @ViewBuilder
+    private func modelRow(_ model: String) -> some View {
+        let isSelected = selectedModel == model
+        let tint = ModelDisplayStyle.accent(for: model)
+        let rowFill: Color = isSelected ? tint.opacity(colorScheme == .dark ? 0.18 : 0.11) : .clear
+        let rowStroke: Color = isSelected ? tint.opacity(colorScheme == .dark ? 0.42 : 0.28) : .clear
+        let titleColor: Color = isSelected ? Color.primary : Color.primary.opacity(0.76)
+
+        Button {
+            withAnimation(.snappy(duration: 0.2)) {
+                selectedModel = model
+            }
+            AgyHaptics.selection()
+        } label: {
+            HStack(spacing: 9) {
+                ZStack {
+                    if isSelected {
+                        Circle()
+                            .fill(tint.opacity(colorScheme == .dark ? 0.30 : 0.22))
+                            .frame(width: 14, height: 14)
+                    }
+                    Circle()
+                        .fill(isSelected ? tint : AgyTheme.subtleText.opacity(0.32))
+                        .frame(width: isSelected ? 6.5 : 5, height: isSelected ? 6.5 : 5)
+                }
+                .frame(width: 14, height: 14)
+
+                Text(model)
+                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(titleColor)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 8)
+
+                Text(ModelDisplayStyle.tierBadge(for: model))
+                    .font(.system(size: 10, weight: isSelected ? .semibold : .medium, design: .monospaced))
+                    .foregroundStyle(isSelected ? tint : AgyTheme.subtleText.opacity(0.78))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(rowFill)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(rowStroke, lineWidth: 0.8)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func effortSegmentButton(_ effort: String) -> some View {
+        let isSelected = selectedEffort == effort
+        let activeTint = ModelDisplayStyle.accent(for: selectedModel)
+        Button {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                selectedEffort = effort
+            }
+            AgyHaptics.selection()
+        } label: {
+            Text(ModelDisplayStyle.effortSegmentTitle(effort))
+                .font(.system(size: 11, weight: isSelected ? .semibold : .medium, design: .monospaced))
+                .foregroundStyle(isSelected ? activeTint : AgyTheme.subtleText)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background {
+                    if isSelected {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(activeTint.opacity(colorScheme == .dark ? 0.22 : 0.13))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(activeTint.opacity(0.35), lineWidth: 0.75)
+                            )
+                            .matchedGeometryEffect(id: "effortThumb", in: effortThumbNS)
+                    }
+                }
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -865,6 +1169,9 @@ private struct ChatMessageStreamView<EmptyHero: View>: View {
                                 turn: turn,
                                 isStreaming: isRunning && turn.id == lastTurnId,
                                 isHandingOff: store.isHandingOffConversation,
+                                loadImage: { path in
+                                    await store.loadChatAttachmentImage(path: path)
+                                },
                                 onOpenFile: { path in
                                     onDismissKeyboard()
                                     store.openFilePreview(path: path)
@@ -952,6 +1259,7 @@ private struct ChatTurnView: View, Equatable {
     let turn: ChatTurn
     let isStreaming: Bool
     let isHandingOff: Bool
+    let loadImage: (String) async -> UIImage?
     let onOpenFile: (String) -> Void
     let onHandoff: (String, String) -> Void
     @State private var isUserTextExpanded = false
@@ -968,6 +1276,8 @@ private struct ChatTurnView: View, Equatable {
 
     var body: some View {
         if turn.role == .user {
+            let hasImages = !turn.attachments.isEmpty || !turn.localPreviewImages.isEmpty
+            let hasText = !turn.userText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             VStack(alignment: .trailing, spacing: 6) {
                 if !turn.references.isEmpty {
                     HStack(spacing: 5) {
@@ -995,49 +1305,62 @@ private struct ChatTurnView: View, Equatable {
                     }
                 }
 
-                HStack(alignment: .bottom, spacing: 6) {
-                    Spacer(minLength: 44)
-                    if turn.isPendingOutbox {
-                        Image(systemName: "clock")
-                            .font(.caption2)
-                            .foregroundStyle(AgyTheme.subtleText)
-                    }
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(turn.userText)
-                            .font(AgyTheme.bodyFont)
-                            .lineSpacing(3.5)
-                            .foregroundStyle(.primary)
-                            .lineLimit(isLongUserMessage && !isUserTextExpanded ? 6 : nil)
-                            .textSelection(.enabled)
-
-                        if isLongUserMessage {
-                            Button {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                    isUserTextExpanded.toggle()
-                                }
-                                AgyHaptics.lightTap()
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text(isUserTextExpanded ? "收起" : "展开全部 (\(turn.userLineCount) 行)")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                    Image(systemName: isUserTextExpanded ? "chevron.up" : "chevron.down")
-                                        .font(.system(size: 9.5, weight: .semibold))
-                                }
-                                .foregroundStyle(AgyTheme.accent)
-                            }
-                            .buttonStyle(.plain)
+                if hasImages {
+                    ChatMessageImageStrip(
+                        attachments: turn.attachments,
+                        localPreviews: turn.localPreviewImages,
+                        loadImage: loadImage,
+                        onTapPath: { path in
+                            onOpenFile(path)
                         }
+                    )
+                }
+
+                if hasText || !hasImages {
+                    HStack(alignment: .bottom, spacing: 6) {
+                        Spacer(minLength: 44)
+                        if turn.isPendingOutbox {
+                            Image(systemName: "clock")
+                                .font(.caption2)
+                                .foregroundStyle(AgyTheme.subtleText)
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(turn.userText)
+                                .font(AgyTheme.bodyFont)
+                                .lineSpacing(3.5)
+                                .foregroundStyle(.primary)
+                                .lineLimit(isLongUserMessage && !isUserTextExpanded ? 6 : nil)
+                                .textSelection(.enabled)
+
+                            if isLongUserMessage {
+                                Button {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                        isUserTextExpanded.toggle()
+                                    }
+                                    AgyHaptics.lightTap()
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(isUserTextExpanded ? "收起" : "展开全部 (\(turn.userLineCount) 行)")
+                                            .font(.system(size: 11.5, weight: .medium))
+                                        Image(systemName: isUserTextExpanded ? "chevron.up" : "chevron.down")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                    }
+                                    .foregroundStyle(AgyTheme.accent)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 15)
+                        .padding(.vertical, 11)
+                        .background(
+                            AgyTheme.userBubbleFill,
+                            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .strokeBorder(AgyTheme.userBubbleStroke, lineWidth: 0.9)
+                        )
                     }
-                    .padding(.horizontal, 15)
-                    .padding(.vertical, 11)
-                    .background(
-                        AgyTheme.userBubbleFill,
-                        in: RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .strokeBorder(AgyTheme.userBubbleStroke, lineWidth: 0.9)
-                    )
                 }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -1103,6 +1426,162 @@ private struct ChatTurnView: View, Equatable {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+// MARK: - Bidirectional Chat Image Strip (Instant Local Preview + Authenticated Bridge Remote Image)
+
+private struct ChatMessageImageStrip: View {
+    let attachments: [MessageAttachment]
+    let localPreviews: [PendingImageAttachment]
+    let loadImage: (String) async -> UIImage?
+    let onTapPath: (String) -> Void
+
+    private var imageAttachments: [MessageAttachment] {
+        attachments.filter { $0.mimeType.hasPrefix("image/") || $0.path != nil }
+    }
+
+    var body: some View {
+        let remoteList = imageAttachments
+        let useLocal = !localPreviews.isEmpty
+        let totalCount = useLocal ? localPreviews.count : remoteList.count
+
+        if totalCount == 1 {
+            HStack {
+                Spacer(minLength: 44)
+                if useLocal, let first = localPreviews.first {
+                    let remotePath = remoteList.first?.path
+                    localImageCard(first, maxW: 224, maxH: 204, tapPath: remotePath)
+                } else if let first = remoteList.first {
+                    RemoteAttachmentThumbnailView(
+                        attachment: first,
+                        maxW: 224,
+                        maxH: 204,
+                        loadImage: loadImage,
+                        onTapPath: onTapPath
+                    )
+                }
+            }
+        } else if totalCount > 1 {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    if useLocal {
+                        ForEach(Array(localPreviews.enumerated()), id: \.element.id) { idx, item in
+                            let matchedPath = idx < remoteList.count ? remoteList[idx].path : nil
+                            localImageCard(item, maxW: 132, maxH: 132, tapPath: matchedPath)
+                        }
+                    } else {
+                        ForEach(remoteList) { att in
+                            RemoteAttachmentThumbnailView(
+                                attachment: att,
+                                maxW: 132,
+                                maxH: 132,
+                                loadImage: loadImage,
+                                onTapPath: onTapPath
+                            )
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: 300, alignment: .trailing)
+        }
+    }
+
+    @ViewBuilder
+    private func localImageCard(_ item: PendingImageAttachment, maxW: CGFloat, maxH: CGFloat, tapPath: String?) -> some View {
+        let content = Group {
+            if let data = item.rawData, let uiImage = UIImage(data: data) {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(maxWidth: maxW, maxHeight: maxH)
+                    .clipped()
+            } else {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(AgyTheme.elevatedSurface)
+                    .frame(width: min(maxW, 140), height: min(maxH, 110))
+                    .overlay(Image(systemName: "photo").foregroundStyle(AgyTheme.subtleText))
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(AgyTheme.hairline, lineWidth: 0.85)
+        )
+
+        if let tapPath {
+            Button {
+                onTapPath(tapPath)
+            } label: {
+                content
+            }
+            .buttonStyle(.plain)
+        } else {
+            content
+        }
+    }
+}
+
+private struct RemoteAttachmentThumbnailView: View {
+    let attachment: MessageAttachment
+    let maxW: CGFloat
+    let maxH: CGFloat
+    let loadImage: (String) async -> UIImage?
+    let onTapPath: (String) -> Void
+
+    @State private var loadedImage: UIImage?
+    @State private var didAttemptLoad = false
+
+    var body: some View {
+        Button {
+            if let path = attachment.path, !path.isEmpty {
+                onTapPath(path)
+            }
+        } label: {
+            Group {
+                if let img = loadedImage {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(maxWidth: maxW, maxHeight: maxH)
+                        .clipped()
+                } else {
+                    ZStack {
+                        AgyTheme.elevatedSurface
+                        if didAttemptLoad {
+                            VStack(spacing: 4) {
+                                Image(systemName: "photo")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(AgyTheme.subtleText)
+                                Text(attachment.fileName)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(AgyTheme.subtleText)
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 8)
+                            }
+                        } else {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                    }
+                    .frame(width: min(maxW, 156), height: min(maxH, 120))
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(AgyTheme.hairline, lineWidth: 0.85)
+            )
+        }
+        .buttonStyle(.plain)
+        .task(id: attachment.path ?? attachment.id) {
+            guard loadedImage == nil, let path = attachment.path, !path.isEmpty else {
+                didAttemptLoad = true
+                return
+            }
+            loadedImage = await loadImage(path)
+            didAttemptLoad = true
         }
     }
 }

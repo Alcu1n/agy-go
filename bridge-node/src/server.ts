@@ -48,7 +48,7 @@ export class AgyBridgeServer {
     this.actualTlsPort = opts.tlsPort;
     this.store = new EventStore(opts.dataDir);
     this.security = new SecurityManager(opts.dataDir);
-    this.workspace = new WorkspaceEngine(this.store);
+    this.workspace = new WorkspaceEngine(this.store, undefined, opts.dataDir);
     this.pty = new PtyManager();
     this.discovery = new HostDiscoveryAndPower();
     this.adapter = new AntigravityAdapter(this.store, this.workspace, {
@@ -685,7 +685,8 @@ export class AgyBridgeServer {
           title: String(body.title || "新对话"),
           model: String(body.model || this.store.getHostSettings().defaultModel),
           effort: String(body.effort || this.store.getHostSettings().defaultEffort),
-          initialPrompt: body.initialPrompt ? String(body.initialPrompt) : undefined
+          initialPrompt: body.initialPrompt ? String(body.initialPrompt) : undefined,
+          attachments: (body.attachments as { id: string; fileName: string; mimeType: string; dataBase64?: string }[] | undefined) || []
         });
         return { conversation: this.store.getConversation(conv.id) || conv };
       }

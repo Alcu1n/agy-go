@@ -434,6 +434,67 @@ describe("Agy-Go Bridge Daemon E2E", () => {
       const step5Tool = server.store.findLatestToolCallById(tConv.id, "step_tool_5");
       assert.ok(step5Tool && step5Tool.toolCall.status === "succeeded");
       assert.ok(step5Tool.toolCall.outputPreview.includes("MCP_OK"));
+
+      // 4) Verify Desktop -> Mobile image sync: USER_INPUT with `media` emits attachments with real file path
+      const imgDir = path.join(tmpAppDir, "brain", tConv.id, ".user_uploaded");
+      fs.mkdirSync(imgDir, { recursive: true });
+      const desktopImgPath = path.join(imgDir, "media_test_1.png");
+      const tinyPng = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        "base64"
+      );
+      fs.writeFileSync(desktopImgPath, tinyPng);
+      fs.appendFileSync(
+        transcriptFile,
+        JSON.stringify({
+          step_index: 6,
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: "2026-12-19T08:00:05Z",
+          content: "<USER_REQUEST>\n看下这张图\n</USER_REQUEST>",
+          media: [{ mime_type: "image/png", uri: desktopImgPath }]
+        }) + "\n",
+        "utf8"
+      );
+      realAdapter.syncTranscriptForConversation(tConv.id);
+      const tEvents = server.store.getEventsAfter(tConv.id, 0, 0);
+      const imgUserEvt = [...tEvents].reverse().find(
+        (e) => e.payload.type === "userMessage" && e.payload.text === "看下这张图"
+      );
+      assert.ok(imgUserEvt && imgUserEvt.payload.type === "userMessage");
+      assert.equal(imgUserEvt.payload.attachments?.length, 1);
+      assert.equal(imgUserEvt.payload.attachments?.[0].path, desktopImgPath);
+
+      // 5) Verify Mobile -> Desktop image sync: SendPrompt persists base64 image on disk and serves it via /v1/files/raw
+      const sendImgResp = await rpc("SendPrompt", {
+        conversationId: created.id,
+        clientMsgId: "msg_with_img_1",
+        text: "手机传图测试",
+        attachments: [
+          {
+            id: "mob_img_1",
+            fileName: "snap.png",
+            mimeType: "image/png",
+            dataBase64: tinyPng.toString("base64")
+          }
+        ]
+      });
+      assert.equal(sendImgResp.accepted, true);
+      const createdEvts = server.store.getEventsAfter(created.id, 0, 0);
+      const mobImgEvt = [...createdEvts].reverse().find(
+        (e) => e.payload.type === "userMessage" && e.payload.clientMsgId === "msg_with_img_1"
+      );
+      assert.ok(mobImgEvt && mobImgEvt.payload.type === "userMessage");
+      const savedPath = mobImgEvt.payload.attachments?.[0]?.path;
+      assert.ok(savedPath && fs.existsSync(savedPath), "Mobile uploaded image must be persisted on host disk");
+      const rawRes = await fetch(
+        `${baseUrl}/v1/files/raw?projectId=${encodeURIComponent(projects[0].id)}&path=${encodeURIComponent(savedPath!)}`,
+        { headers: { Authorization: `Bearer ${authToken}` } }
+      );
+      assert.equal(rawRes.status, 200);
+      assert.equal(rawRes.headers.get("content-type"), "image/png");
+      const downloadedBytes = Buffer.from(await rawRes.arrayBuffer());
+      assert.equal(downloadedBytes.length, tinyPng.length);
     } finally {
       fs.rmSync(tmpAppDir, { recursive: true, force: true });
     }

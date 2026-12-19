@@ -80,10 +80,12 @@ const IGNORE_DIRS = new Set([
 export class WorkspaceEngine {
   private readonly store: EventStore;
   public readonly appDataDir: string;
+  public readonly bridgeDataDir: string;
 
-  constructor(store: EventStore, appDataDir?: string) {
+  constructor(store: EventStore, appDataDir?: string, bridgeDataDir?: string) {
     this.store = store;
     this.appDataDir = appDataDir || process.env.ANTIGRAVITY_APP_DATA_DIR || path.join(os.homedir(), ".gemini", "antigravity");
+    this.bridgeDataDir = bridgeDataDir || process.env.AGY_BRIDGE_DATA_DIR || path.join(os.homedir(), ".agy-go-bridge");
   }
 
   public registerWorkspace(rootPath: string, explicitId?: string, explicitName?: string): Project {
@@ -735,6 +737,10 @@ export class WorkspaceEngine {
     const brainRoot = path.resolve(path.join(this.appDataDir, "brain"));
     if (fs.existsSync(brainRoot)) {
       allowedRoots.push({ projectId: projectId || "artifacts", root: brainRoot });
+    }
+    const attachmentsRoot = path.resolve(path.join(this.bridgeDataDir, "attachments"));
+    if (fs.existsSync(attachmentsRoot)) {
+      allowedRoots.push({ projectId: projectId || "attachments", root: attachmentsRoot });
     }
 
     // 1. Absolute path inside an allowed root

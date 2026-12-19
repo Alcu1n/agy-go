@@ -46,10 +46,19 @@ interface BridgeStatus {
   error?: string;
 }
 
+interface RelayAttachment {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  path?: string;
+  dataBase64?: string;
+}
+
 interface RelayCommand {
   commandId: string;
   conversationId: string;
   text: string;
+  attachments?: RelayAttachment[];
   target?: "current" | "new";
   createdAtMs: number;
 }
@@ -251,24 +260,74 @@ async function startRelayLoop() {
       }
 
       const cmd = resp?.command;
-      if (cmd && cmd.commandId && cmd.text) {
+      const hasAttachments = Array.isArray(cmd?.attachments) && cmd!.attachments!.length > 0;
+      if (cmd && cmd.commandId && (cmd.text || hasAttachments)) {
         const isNewTarget = cmd.target === "new";
-        addLog(isNewTarget ? `手机发起新对话：${cmd.text.slice(0, 48)}` : `收到手机消息：${cmd.text.slice(0, 52)}`, "info");
+        const previewLabel = cmd.text
+          ? cmd.text.slice(0, 48)
+          : `[图片 ×${cmd.attachments?.length || 1}]`;
+        addLog(isNewTarget ? `手机发起新对话：${previewLabel}` : `收到手机消息：${previewLabel}`, "info");
         render();
         try {
+          const contentBlocks: Array<Record<string, unknown>> = [];
+          if (cmd.text) {
+            contentBlocks.push({ type: "text", text: cmd.text });
+          }
+          for (const att of cmd.attachments || []) {
+            if (att.dataBase64 && att.mimeType && att.mimeType.startsWith("image/")) {
+              contentBlocks.push({
+                type: "image",
+                data: att.dataBase64,
+                mimeType: att.mimeType,
+              });
+            }
+          }
+          if (contentBlocks.length === 0) {
+            contentBlocks.push({ type: "text", text: "请查看我上传的图片。" });
+          }
           const messagePayload: Record<string, unknown> = {
             role: "user",
-            content: [{ type: "text", text: cmd.text }],
+            content: contentBlocks,
           };
           if (isNewTarget) {
             messagePayload._meta = {
               "com.google.antigravity/message": { target: "new" },
             };
           }
-          const sendRes = await app.sendMessage(messagePayload as Parameters<typeof app.sendMessage>[0]);
+
+          let sendRes: unknown;
+          try {
+            sendRes = await app.sendMessage(messagePayload as Parameters<typeof app.sendMessage>[0]);
+          } catch (firstErr) {
+            // Graceful fallback if host denies binary image blocks: attach local file paths as text
+            const fallbackPaths = (cmd.attachments || []).map((a) => a.path).filter(Boolean);
+            if (hasAttachments && fallbackPaths.length > 0) {
+              const fallbackText =
+                `${cmd.text || "请查看以下图片："}\n\n[手机端上传的图片文件：\n` +
+                fallbackPaths.map((p) => `- ${p}`).join("\n") +
+                "\n]";
+              const fallbackPayload: Record<string, unknown> = {
+                role: "user",
+                content: [{ type: "text", text: fallbackText }],
+              };
+              if (isNewTarget) {
+                fallbackPayload._meta = {
+                  "com.google.antigravity/message": { target: "new" },
+                };
+              }
+              sendRes = await app.sendMessage(fallbackPayload as Parameters<typeof app.sendMessage>[0]);
+            } else {
+              throw firstErr;
+            }
+          }
           const createdConvId = isNewTarget ? extractCreatedConvId(sendRes) : "";
           relayedCount++;
-          addLog(isNewTarget ? "已在桌面端新建同步对话 ✓" : "已原位同步至桌面会话 ✓", "sent");
+          addLog(
+            isNewTarget
+              ? "已在桌面端新建同步对话 ✓"
+              : (hasAttachments ? `已同步文字与 ${cmd.attachments!.length} 张图片至桌面 ✓` : "已原位同步至桌面会话 ✓"),
+            "sent"
+          );
           await callToolJson("agy_go_relay_ack", {
             commandId: cmd.commandId,
             ok: true,

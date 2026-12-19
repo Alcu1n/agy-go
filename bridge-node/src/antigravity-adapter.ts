@@ -7,6 +7,7 @@ import type {
   ApprovalDecision,
   ContextReference,
   Conversation,
+  MessageAttachmentPayload,
   RunState,
   StepChecklistItem
 } from "./types.ts";
@@ -30,10 +31,22 @@ interface PendingQuestion {
   resolve: (selectedIds: string[], customText: string) => void;
 }
 
+interface MobileAttachmentInput {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  dataBase64?: string;
+}
+
+interface PersistedAttachment extends MessageAttachmentPayload {
+  dataBase64?: string;
+}
+
 interface RelayCommandItem {
   commandId: string;
   conversationId: string;
   text: string;
+  attachments?: PersistedAttachment[];
   target?: "current" | "new";
   createdAtMs: number;
 }
@@ -624,13 +637,65 @@ export class AntigravityAdapter {
     return stillRunning.length;
   }
 
-  private async dispatchNewConversationViaAnyRelay(text: string): Promise<string | null> {
+  private persistMobileAttachments(
+    conversationId: string,
+    attachments: MobileAttachmentInput[] = []
+  ): PersistedAttachment[] {
+    if (!attachments || attachments.length === 0) return [];
+    const safeConv = conversationId.replace(/[^a-zA-Z0-9._-]/g, "_") || "general";
+    const dir = path.join(this.bridgeDataDir, "attachments", safeConv);
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    } catch {
+      // ignore
+    }
+
+    const out: PersistedAttachment[] = [];
+    for (const att of attachments) {
+      const id = (att.id || crypto.randomBytes(6).toString("hex")).replace(/[^a-zA-Z0-9._-]/g, "_");
+      const rawName = path.basename(att.fileName || "image.jpg").replace(/[^a-zA-Z0-9._-]/g, "_") || "image.jpg";
+      const mimeType = att.mimeType || "image/jpeg";
+      let savedPath: string | undefined;
+      if (att.dataBase64) {
+        try {
+          const buf = Buffer.from(att.dataBase64, "base64");
+          if (buf.length > 0 && buf.length <= 15 * 1024 * 1024) {
+            const targetPath = path.join(dir, `${id}_${rawName}`);
+            fs.writeFileSync(targetPath, buf, { mode: 0o600 });
+            savedPath = targetPath;
+          }
+        } catch {
+          // ignore write error
+        }
+      }
+      out.push({
+        id,
+        fileName: rawName,
+        mimeType,
+        path: savedPath,
+        dataBase64: att.dataBase64
+      });
+    }
+    return out;
+  }
+
+  private formatAttachmentPathsHint(attachments: PersistedAttachment[]): string {
+    const paths = attachments.map((a) => a.path).filter((p): p is string => Boolean(p));
+    if (paths.length === 0) return "";
+    return `\n\n[用户从手机端上传了 ${paths.length} 张图片，可使用 read_file 查看原图：\n${paths.map((p) => `- ${p}`).join("\n")}\n]`;
+  }
+
+  private async dispatchNewConversationViaAnyRelay(
+    text: string,
+    attachments: PersistedAttachment[] = []
+  ): Promise<string | null> {
     if (!this.hasAnyActiveDesktopRelay()) return null;
     const commandId = `newconv_${crypto.randomBytes(6).toString("hex")}`;
     const cmd: RelayCommandItem = {
       commandId,
       conversationId: "",
       text,
+      attachments: attachments.length > 0 ? attachments : undefined,
       target: "new",
       createdAtMs: Date.now()
     };
@@ -667,7 +732,8 @@ export class AntigravityAdapter {
     conv: Conversation,
     turnId: string,
     text: string,
-    references: ContextReference[]
+    references: ContextReference[],
+    attachments: PersistedAttachment[] = []
   ): Promise<void> {
     const refPrefix = references.length > 0
       ? `参考上下文：\n${references.map((r) => `- ${r.displayLabel} (${r.value})`).join("\n")}\n\n`
@@ -678,6 +744,7 @@ export class AntigravityAdapter {
       commandId,
       conversationId: conv.id,
       text: fullText,
+      attachments: attachments.length > 0 ? attachments : undefined,
       target: "current",
       createdAtMs: Date.now()
     };
@@ -743,12 +810,13 @@ export class AntigravityAdapter {
     conv: Conversation,
     turnId: string,
     text: string,
-    references: ContextReference[]
+    references: ContextReference[],
+    attachments: PersistedAttachment[] = []
   ): Promise<void> {
     const refPrefix = references.length > 0
       ? `参考上下文：\n${references.map((r) => `- ${r.displayLabel} (${r.value})`).join("\n")}\n\n`
       : "";
-    const fullText = `${refPrefix}${text}`;
+    const fullText = `${refPrefix}${text}${this.formatAttachmentPathsHint(attachments)}`;
     const commandId = `hcmd_${crypto.randomBytes(6).toString("hex")}`;
 
     this.enqueueHookMobilePrompt(conv.id, commandId, fullText);
@@ -777,7 +845,7 @@ export class AntigravityAdapter {
       this.removeHookMobilePrompt(conv.id, commandId);
       // If a relay mounted in the meantime, hand off to Tier 1 immediately!
       if (this.hasActiveDesktopRelay(conv.id)) {
-        await this.dispatchViaDesktopMcpRelay(conv, turnId, text, references);
+        await this.dispatchViaDesktopMcpRelay(conv, turnId, text, references, attachments);
         return;
       }
       this.store.appendEvent(conv.id, turnId, {
@@ -1573,17 +1641,23 @@ export class AntigravityAdapter {
             this.clearCancelRequest(conversationId);
           }
           pendingTools.clear();
-          const cleanText = extractUserRequestText(String(obj.content || ""));
-          if (cleanText) {
-            const skipDup =
-              this.consumeRecentMobilePrompt(conversationId, cleanText) ||
-              this.consumeRecentHookUserMsg(conversationId, cleanText);
-            if (!skipDup) {
+          const rawContent = String(obj.content || "");
+          const cleanText = extractUserRequestText(rawContent);
+          const mediaAttachments = extractTranscriptMediaAttachments(obj.media, rawContent, stepIdx);
+          if (cleanText || mediaAttachments.length > 0) {
+            const skipDup = cleanText
+              ? (this.consumeRecentMobilePrompt(conversationId, cleanText) ||
+                 this.consumeRecentHookUserMsg(conversationId, cleanText))
+              : false;
+            // Even if PreInvocation hook emitted the bare text 100ms earlier, re-emit with `attachments`
+            // so Mobile merges desktop-uploaded images into the exact same user bubble in-place!
+            if (!skipDup || mediaAttachments.length > 0) {
               this.store.appendEvent(conversationId, `step_${stepIdx}`, {
                 type: "userMessage",
                 clientMsgId: `desktop_step_${conversationId}_${stepIdx}`,
                 text: cleanText,
-                references: []
+                references: [],
+                attachments: mediaAttachments.length > 0 ? mediaAttachments : undefined
               });
               emittedAny = true;
             }
@@ -1864,14 +1938,22 @@ export class AntigravityAdapter {
     model: string;
     effort: string;
     initialPrompt?: string;
+    attachments?: MobileAttachmentInput[];
   }): Promise<Conversation> {
     const lsCreds = this.getDesktopLsCredentials();
     const now = Date.now();
     const project = this.store.getProject(params.projectId);
     const cwd = project?.rootPath && fs.existsSync(project.rootPath) ? project.rootPath : process.cwd();
+    const incomingAttachments = params.attachments || [];
+    const hasInitialContent = Boolean((params.initialPrompt && params.initialPrompt.trim().length > 0) || incomingAttachments.length > 0);
+    const cleanInitialPrompt = (params.initialPrompt || "").trim();
 
     if (!this.demoMode && lsCreds) {
       try {
+        const preSaved = incomingAttachments.length > 0
+          ? this.persistMobileAttachments(`new_${now}`, incomingAttachments)
+          : [];
+        const promptForLs = cleanInitialPrompt + this.formatAttachmentPathsHint(preSaved);
         const body: Record<string, unknown> = {
           title: params.title || "新对话",
           model: mapModelToConversationServiceTier(params.model)
@@ -1879,8 +1961,8 @@ export class AntigravityAdapter {
         if (params.projectId && params.projectId !== "outside-of-project" && !params.projectId.startsWith("proj_")) {
           body.projectId = params.projectId;
         }
-        if (params.initialPrompt && params.initialPrompt.trim().length > 0) {
-          body.prompt = [{ text: params.initialPrompt.trim() }];
+        if (hasInitialContent) {
+          body.prompt = [{ text: promptForLs || "请查看我上传的图片。" }];
         }
 
         const res = await fetch(`http://${lsCreds.address}/product.v1.ConversationService/CreateConversation`, {
@@ -1909,8 +1991,8 @@ export class AntigravityAdapter {
               id: createdId,
               projectId: data.conversation.metadata?.projectId || params.projectId || "outside-of-project",
               title: data.conversation.annotations?.title || params.title || "新对话",
-              summary: params.initialPrompt?.slice(0, 80) || "",
-              runState: params.initialPrompt?.trim() ? "RUN_STATE_RUNNING" : "RUN_STATE_IDLE",
+              summary: (cleanInitialPrompt || (preSaved.length > 0 ? `[图片 ×${preSaved.length}]` : "")).slice(0, 80),
+              runState: hasInitialContent ? "RUN_STATE_RUNNING" : "RUN_STATE_IDLE",
               model: params.model,
               effort: params.effort,
               pinned: false,
@@ -1925,14 +2007,17 @@ export class AntigravityAdapter {
             };
             this.store.upsertConversation(conv);
             this.ensureTranscriptWatcher(createdId);
-            if (params.initialPrompt && params.initialPrompt.trim().length > 0) {
+            if (hasInitialContent) {
               const turnId = `turn_${crypto.randomBytes(6).toString("hex")}`;
-              this.recordRecentMobilePrompt(createdId, params.initialPrompt.trim());
+              this.recordRecentMobilePrompt(createdId, promptForLs || cleanInitialPrompt);
               this.store.appendEvent(createdId, turnId, {
                 type: "userMessage",
                 clientMsgId: `init_${crypto.randomBytes(6).toString("hex")}`,
-                text: params.initialPrompt.trim(),
-                references: []
+                text: cleanInitialPrompt,
+                references: [],
+                attachments: preSaved.length > 0
+                  ? preSaved.map(({ id, fileName, mimeType, path: p }) => ({ id, fileName, mimeType, path: p }))
+                  : undefined
               });
               this.store.appendEvent(createdId, turnId, {
                 type: "runStateChanged",
@@ -1950,14 +2035,17 @@ export class AntigravityAdapter {
     }
 
     // Tier 2 for new conversation with initialPrompt: ask any active Desktop MCP App Relay to spawn a native desktop session (`target: "new"`)
-    if (!this.demoMode && params.initialPrompt && params.initialPrompt.trim().length > 0 && this.hasAnyActiveDesktopRelay()) {
-      const relayCreatedId = await this.dispatchNewConversationViaAnyRelay(params.initialPrompt.trim()).catch(() => null);
+    if (!this.demoMode && hasInitialContent && this.hasAnyActiveDesktopRelay()) {
+      const preSaved = incomingAttachments.length > 0
+        ? this.persistMobileAttachments(`relay_${now}`, incomingAttachments)
+        : [];
+      const relayCreatedId = await this.dispatchNewConversationViaAnyRelay(cleanInitialPrompt, preSaved).catch(() => null);
       if (relayCreatedId) {
         const conv: Conversation = {
           id: relayCreatedId,
           projectId: params.projectId,
-          title: params.title || params.initialPrompt.trim().slice(0, 34),
-          summary: params.initialPrompt.slice(0, 80),
+          title: params.title || (cleanInitialPrompt || "图片对话").slice(0, 34),
+          summary: cleanInitialPrompt.slice(0, 80),
           runState: "RUN_STATE_RUNNING",
           model: params.model,
           effort: params.effort,
@@ -1974,12 +2062,15 @@ export class AntigravityAdapter {
         this.store.upsertConversation(conv);
         this.ensureTranscriptWatcher(relayCreatedId);
         const turnId = `turn_${crypto.randomBytes(6).toString("hex")}`;
-        this.recordRecentMobilePrompt(relayCreatedId, params.initialPrompt.trim());
+        this.recordRecentMobilePrompt(relayCreatedId, cleanInitialPrompt);
         this.store.appendEvent(relayCreatedId, turnId, {
           type: "userMessage",
           clientMsgId: `init_${crypto.randomBytes(6).toString("hex")}`,
-          text: params.initialPrompt.trim(),
-          references: []
+          text: cleanInitialPrompt,
+          references: [],
+          attachments: preSaved.length > 0
+            ? preSaved.map(({ id, fileName, mimeType, path: p }) => ({ id, fileName, mimeType, path: p }))
+            : undefined
         });
         this.store.appendEvent(relayCreatedId, turnId, {
           type: "runStateChanged",
@@ -1998,7 +2089,7 @@ export class AntigravityAdapter {
           id: acpSessionId,
           projectId: params.projectId,
           title: params.title || "新对话",
-          summary: params.initialPrompt?.slice(0, 80) || "",
+          summary: cleanInitialPrompt.slice(0, 80),
           runState: "RUN_STATE_IDLE",
           model: params.model,
           effort: params.effort,
@@ -2013,13 +2104,14 @@ export class AntigravityAdapter {
           source: "acp"
         };
         this.store.upsertConversation(conv);
-        if (params.initialPrompt && params.initialPrompt.trim().length > 0) {
+        if (hasInitialContent) {
           await this.sendPrompt({
             conversationId: acpSessionId,
             clientMsgId: `init_${crypto.randomBytes(6).toString("hex")}`,
-            text: params.initialPrompt.trim(),
+            text: cleanInitialPrompt,
             model: params.model,
-            effort: params.effort
+            effort: params.effort,
+            attachments: incomingAttachments
           });
         }
         return this.store.getConversation(acpSessionId) || conv;
@@ -2092,7 +2184,8 @@ export class AntigravityAdapter {
         title: autoTitle,
         model,
         effort,
-        initialPrompt: fullPrompt
+        initialPrompt: fullPrompt,
+        attachments: params.attachments || []
       });
       if (upgraded.source === "conversation_service" && upgraded.id !== conv.id) {
         if (conv.source === "conversation_service") {
@@ -2119,6 +2212,7 @@ export class AntigravityAdapter {
     }
 
     this.recordRecentMobilePrompt(params.conversationId, params.text);
+    const savedAttachments = this.persistMobileAttachments(params.conversationId, params.attachments || []);
 
     const userEvt = this.store.appendEvent(
       params.conversationId,
@@ -2128,7 +2222,9 @@ export class AntigravityAdapter {
         clientMsgId: params.clientMsgId,
         text: params.text,
         references: params.references || [],
-        attachments: (params.attachments || []).map(({ id, fileName, mimeType }) => ({ id, fileName, mimeType }))
+        attachments: savedAttachments.length > 0
+          ? savedAttachments.map(({ id, fileName, mimeType, path: p }) => ({ id, fileName, mimeType, path: p }))
+          : undefined
       },
       params.clientMsgId
     );
@@ -2152,7 +2248,7 @@ export class AntigravityAdapter {
 
     // Tier 1 (Optimal): Live MCP App Relay attached to this exact desktop conversation!
     if (this.hasActiveDesktopRelay(params.conversationId)) {
-      this.dispatchViaDesktopMcpRelay(conv, turnId, params.text, params.references || []).catch((err) => {
+      this.dispatchViaDesktopMcpRelay(conv, turnId, params.text, params.references || [], savedAttachments).catch((err) => {
         if (!abort.signal.aborted) {
           this.emitError(params.conversationId, turnId, err instanceof Error ? err.message : String(err));
         }
@@ -2168,7 +2264,7 @@ export class AntigravityAdapter {
 
       if (isDesktopRunning) {
         // Tier 2 (Zero-Click Running Hook Injection): inject seamlessly into Desktop's active execution loop!
-        this.dispatchViaRunningHookQueue(conv, turnId, params.text, params.references || []).catch((err) => {
+        this.dispatchViaRunningHookQueue(conv, turnId, params.text, params.references || [], savedAttachments).catch((err) => {
           if (!abort.signal.aborted) {
             this.emitError(params.conversationId, turnId, err instanceof Error ? err.message : String(err));
           }
@@ -2179,7 +2275,7 @@ export class AntigravityAdapter {
       // Brief grace wait in case a desktop relay iframe is mid-reconnect (< 500ms)
       await new Promise((r) => setTimeout(r, 450));
       if (this.hasActiveDesktopRelay(params.conversationId)) {
-        this.dispatchViaDesktopMcpRelay(conv, turnId, params.text, params.references || []).catch((err) => {
+        this.dispatchViaDesktopMcpRelay(conv, turnId, params.text, params.references || [], savedAttachments).catch((err) => {
           if (!abort.signal.aborted) {
             this.emitError(params.conversationId, turnId, err instanceof Error ? err.message : String(err));
           }
@@ -3163,6 +3259,61 @@ export function resolveAcpModelId(
   if (sameFamily) return sameFamily.modelId;
 
   return availableModels[0].modelId;
+}
+
+function extractTranscriptMediaAttachments(
+  mediaField: unknown,
+  rawContent: string,
+  stepIdx: number
+): MessageAttachmentPayload[] {
+  const results: MessageAttachmentPayload[] = [];
+  const seenPaths = new Set<string>();
+
+  if (Array.isArray(mediaField)) {
+    for (let i = 0; i < mediaField.length; i++) {
+      const item = mediaField[i] as { mime_type?: string; mimeType?: string; uri?: string; path?: string } | null;
+      if (!item || typeof item !== "object") continue;
+      const rawUri = String(item.uri || item.path || "").trim();
+      const filePath = rawUri.startsWith("file://") ? rawUri.slice("file://".length) : rawUri;
+      if (!filePath || seenPaths.has(filePath)) continue;
+      seenPaths.add(filePath);
+      const mimeType = String(item.mime_type || item.mimeType || inferImageMimeFromPath(filePath));
+      results.push({
+        id: `media_${stepIdx}_${i}`,
+        fileName: path.basename(filePath) || `image_${i + 1}.png`,
+        mimeType,
+        path: filePath
+      });
+    }
+  }
+
+  // Fallback: extract uploaded image file paths referenced in <ADDITIONAL_METADATA>
+  if (results.length === 0 && rawContent.includes(".user_uploaded/")) {
+    const matches = rawContent.matchAll(/(?:^|\n)\s*-\s*(\/[^\n]+\.(?:png|jpe?g|webp|gif|heic))/gi);
+    let idx = 0;
+    for (const m of matches) {
+      const filePath = m[1].trim();
+      if (!filePath || seenPaths.has(filePath)) continue;
+      seenPaths.add(filePath);
+      results.push({
+        id: `meta_media_${stepIdx}_${idx++}`,
+        fileName: path.basename(filePath),
+        mimeType: inferImageMimeFromPath(filePath),
+        path: filePath
+      });
+    }
+  }
+
+  return results;
+}
+
+function inferImageMimeFromPath(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".png") return "image/png";
+  if (ext === ".webp") return "image/webp";
+  if (ext === ".gif") return "image/gif";
+  if (ext === ".heic") return "image/heic";
+  return "image/jpeg";
 }
 
 function mapModelToConversationServiceTier(model: string): "pro" | "flash" | "flash_lite" {

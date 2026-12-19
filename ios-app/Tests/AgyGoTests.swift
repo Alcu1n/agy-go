@@ -1,4 +1,6 @@
 import XCTest
+import SwiftUI
+import UIKit
 import CryptoKit
 import TailscaleKit
 @testable import Agy_Go
@@ -518,6 +520,144 @@ final class AgyGoTests: XCTestCase {
             }
             if case let .thinking(_, _, _, done) = seg {
                 XCTAssertTrue(done)
+            }
+        }
+    }
+
+    func testUserMessageMergesDesktopMediaAttachmentsWithoutDuplicatingBubble() {
+        let convId = "conv_img_merge"
+        // PreInvocation hook arrives first with bare text
+        let hookEvt = AgentEventEnvelope(
+            sequence: 1,
+            timestampMs: 1_700_000_000_000,
+            conversationId: convId,
+            turnId: "hook_user_1",
+            payload: .userMessage(clientMsgId: "desktop_hook_1", text: "看下这张截图", references: [], attachments: [])
+        )
+        // Transcript USER_INPUT arrives 120ms later with the desktop-uploaded image attachment
+        let media = MessageAttachment(
+            id: "media_401_0",
+            fileName: "media_test.png",
+            mimeType: "image/png",
+            path: "/Users/alcuin/.gemini/antigravity/brain/c/media_test.png"
+        )
+        let transcriptEvt = AgentEventEnvelope(
+            sequence: 2,
+            timestampMs: 1_700_000_000_120,
+            conversationId: convId,
+            turnId: "step_401",
+            payload: .userMessage(clientMsgId: "desktop_step_401", text: "看下这张截图", references: [], attachments: [media])
+        )
+
+        let snap = ChatTurnReducer.build(from: [hookEvt, transcriptEvt], prewarmMarkdown: false)
+        XCTAssertEqual(snap.turns.count, 1, "Desktop media follow-up must merge into existing user bubble without duplicating")
+        XCTAssertEqual(snap.turns[0].attachments.count, 1)
+        XCTAssertEqual(snap.turns[0].attachments[0].path, media.path)
+    }
+
+    @MainActor
+    func testLiquidGlassModelPickerLayoutAndSingleLinePill() {
+        // Verify compact effort label & single-line pill sizing for longest model name + medium effort
+        XCTAssertEqual(ModelDisplayStyle.shortModelName("Gemini 4 Hydrogen"), "Hydrogen")
+        XCTAssertEqual(ModelDisplayStyle.shortEffortLabel("medium"), "med")
+
+        let popover = LiquidGlassModelPickerPopover(
+            models: ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Gemini Helium"],
+            selectedModel: .constant("Gemini 4 Hydrogen"),
+            selectedEffort: .constant("medium"),
+            onDismiss: {}
+        )
+        let host = UIHostingController(rootView: popover)
+        host.view.frame = CGRect(x: 0, y: 0, width: 286, height: 290)
+        host.view.layoutIfNeeded()
+        let fitted = host.sizeThatFits(in: CGSize(width: 286, height: 600))
+        XCTAssertGreaterThan(fitted.width, 240)
+        XCTAssertLessThanOrEqual(fitted.width, 286)
+        XCTAssertGreaterThan(fitted.height, 180)
+        XCTAssertLessThan(fitted.height, 340)
+
+        // Optional visual proof capture when invoked with AGY_VISUAL_PROOF_DIR
+        if let outDir = ProcessInfo.processInfo.environment["AGY_VISUAL_PROOF_DIR"], !outDir.isEmpty,
+           let windowScene = UIApplication.shared.connectedScenes.first(where: { $0 is UIWindowScene }) as? UIWindowScene {
+            let scenes: [(String, UIUserInterfaceStyle, Color)] = [
+                ("model_popover_proof_light.png", .light, Color(red: 0.94, green: 0.95, blue: 0.97)),
+                ("model_popover_proof_dark.png", .dark, Color(red: 0.06, green: 0.07, blue: 0.09))
+            ]
+            for (fileName, style, bg) in scenes {
+                let previewRoot = ZStack(alignment: .bottomTrailing) {
+                    bg.ignoresSafeArea()
+                    VStack(alignment: .trailing, spacing: 10) {
+                        LiquidGlassModelPickerPopover(
+                            models: ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Gemini Helium"],
+                            selectedModel: .constant("Gemini 4 Hydrogen"),
+                            selectedEffort: .constant("medium"),
+                            onDismiss: {}
+                        )
+                        // Simulated bottom toolbar row on 393pt iPhone with keyboard focus button visible
+                        HStack(spacing: 3) {
+                            ForEach(["at", "slash.circle", "photo", "mic"], id: \.self) { icon in
+                                Image(systemName: icon)
+                                    .font(.system(size: 14.5, weight: .medium))
+                                    .foregroundStyle(.primary.opacity(0.76))
+                                    .frame(width: 30, height: 30)
+                            }
+                            Image(systemName: "keyboard.chevron.compact.down")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(AgyTheme.accent)
+                                .frame(width: 30, height: 28)
+                                .background(AgyTheme.accent.opacity(0.14), in: Capsule())
+                            Spacer(minLength: 4)
+                            let tint = ModelDisplayStyle.accent(for: "Gemini 4 Hydrogen")
+                            HStack(spacing: 4.5) {
+                                Circle().fill(tint).frame(width: 5.5, height: 5.5)
+                                Text(ModelDisplayStyle.shortModelName("Gemini 4 Hydrogen"))
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                Text(ModelDisplayStyle.shortEffortLabel("medium"))
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(AgyTheme.subtleText)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 8, weight: .bold))
+                                    .foregroundStyle(AgyTheme.subtleText)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(tint.opacity(0.14), in: Capsule())
+                            .overlay(Capsule().strokeBorder(tint.opacity(0.45), lineWidth: 0.85))
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .agyFloatingGlass(interactive: false, cornerRadius: 24)
+                    }
+                    .padding(16)
+                }
+
+                let vc = UIHostingController(rootView: previewRoot)
+                vc.overrideUserInterfaceStyle = style
+                let window = UIWindow(windowScene: windowScene)
+                window.frame = CGRect(x: 0, y: 0, width: 393, height: 420)
+                window.overrideUserInterfaceStyle = style
+                window.rootViewController = vc
+                window.windowLevel = .alert + 1
+                window.makeKeyAndVisible()
+                vc.view.frame = window.bounds
+                vc.view.setNeedsLayout()
+                vc.view.layoutIfNeeded()
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.15))
+
+                let renderer = UIGraphicsImageRenderer(size: window.bounds.size)
+                let img = renderer.image { _ in
+                    window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+                }
+                if let png = img.pngData() {
+                    try? png.write(to: URL(fileURLWithPath: outDir).appendingPathComponent(fileName))
+                }
+                window.isHidden = true
             }
         }
     }
