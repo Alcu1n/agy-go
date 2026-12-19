@@ -2,7 +2,7 @@ name: AgyGo
 options:
   bundleIdPrefix: com.agygo
   deploymentTarget:
-    iOS: "18.0"
+    iOS: "18.1"
   xcodeVersion: "16.0"
   createIntermediateGroups: true
 settings:

@@ -21,14 +21,16 @@ cp "${PLUGIN_SRC}/assets/logo.svg" "${PLUGIN_DST}/assets/logo.svg"
 cp "${PLUGIN_SRC}/rules/AGENTS.md" "${PLUGIN_DST}/rules/AGENTS.md"
 cp "${PLUGIN_SRC}/bin/mcp-server.mjs" "${PLUGIN_DST}/bin/mcp-server.mjs"
 cp "${PLUGIN_SRC}/bin/agy-sync-hook.mjs" "${PLUGIN_DST}/bin/agy-sync-hook.mjs"
+cp "${PLUGIN_SRC}/bin/sync-ls-endpoint.sh" "${PLUGIN_DST}/bin/sync-ls-endpoint.sh"
 if [[ -f "${PLUGIN_SRC}/bin/ensure-relay-hook.mjs" ]]; then
   cp "${PLUGIN_SRC}/bin/ensure-relay-hook.mjs" "${PLUGIN_DST}/bin/ensure-relay-hook.mjs"
 fi
 cp "${PLUGIN_SRC}/dist/relay.html" "${PLUGIN_DST}/dist/relay.html"
-chmod +x "${PLUGIN_DST}/bin/mcp-server.mjs" "${PLUGIN_DST}/bin/agy-sync-hook.mjs"
+chmod +x "${PLUGIN_DST}/bin/mcp-server.mjs" "${PLUGIN_DST}/bin/agy-sync-hook.mjs" "${PLUGIN_DST}/bin/sync-ls-endpoint.sh"
 
-echo "==> 3. Notifying running Antigravity Language Server (if available)..."
+echo "==> 3. Registering local Desktop Language Server endpoint & notifying Antigravity..."
 if [[ -n "${ANTIGRAVITY_LS_ADDRESS:-}" && -n "${ANTIGRAVITY_CSRF_TOKEN:-}" ]]; then
+  sh "${PLUGIN_DST}/bin/sync-ls-endpoint.sh" >/dev/null 2>&1 || true
   curl -sf -X POST \
     -H "Content-Type: application/json" \
     -H "x-codeium-csrf-token: ${ANTIGRAVITY_CSRF_TOKEN}" \

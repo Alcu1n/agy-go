@@ -168,7 +168,7 @@ public enum ChatTurnReducer {
             // Update existing tool record in-place across any toolGroup in this turn (PreToolUse -> GENERIC)
             var updatedInPlace = false
             for sIdx in turns[idx].segments.indices.reversed() {
-                if case var .toolGroup(gId, gKey, gTools) = turns[idx].segments[sIdx],
+                if case .toolGroup(let gId, let gKey, var gTools) = turns[idx].segments[sIdx],
                    let tIdx = gTools.firstIndex(where: { $0.callId == record.callId }) {
                     gTools[tIdx] = record
                     turns[idx].segments[sIdx] = .toolGroup(id: gId, turnKey: gKey, tools: gTools)
@@ -178,7 +178,7 @@ public enum ChatTurnReducer {
             }
             if !updatedInPlace {
                 if let lastSegIdx = turns[idx].segments.indices.last,
-                   case var .toolGroup(gId, gKey, gTools) = turns[idx].segments[lastSegIdx] {
+                   case .toolGroup(let gId, let gKey, var gTools) = turns[idx].segments[lastSegIdx] {
                     gTools.append(record)
                     turns[idx].segments[lastSegIdx] = .toolGroup(id: gId, turnKey: gKey, tools: gTools)
                 } else {
@@ -223,6 +223,59 @@ public enum ChatTurnReducer {
         }
     }
 
+    /// Deterministically settles every unfinished `"running"` tool call and open `.thinking` segment
+    /// whenever a turn stops, is aborted, or transitions back to `.idle`/`.error`.
+    public static func settleActiveItems(in turns: inout [ChatTurn], aborted: Bool) {
+        let finalStatus = aborted ? "rejected" : "succeeded"
+        func settled(_ record: ToolCallRecord) -> ToolCallRecord {
+            ToolCallRecord(
+                callId: record.callId,
+                toolName: record.toolName,
+                category: record.category,
+                summary: record.summary,
+                argumentsJson: record.argumentsJson,
+                outputPreview: (aborted && record.outputPreview.isEmpty) ? "任务已中止" : record.outputPreview,
+                status: finalStatus,
+                durationMs: record.durationMs,
+                exitCode: record.exitCode,
+                stepIndex: record.stepIndex
+            )
+        }
+
+        for i in turns.indices {
+            if turns[i].role == .assistant {
+                if !turns[i].thinkingText.isEmpty && !turns[i].thinkingCompleted {
+                    turns[i].thinkingCompleted = true
+                }
+                if !turns[i].assistantMarkdown.isEmpty && !turns[i].assistantCompleted {
+                    turns[i].assistantCompleted = true
+                }
+            }
+            for tIdx in turns[i].toolCalls.indices where turns[i].toolCalls[tIdx].status == "running" {
+                turns[i].toolCalls[tIdx] = settled(turns[i].toolCalls[tIdx])
+            }
+            for sIdx in turns[i].segments.indices {
+                switch turns[i].segments[sIdx] {
+                case .toolGroup(let gId, let gKey, var gTools):
+                    var changed = false
+                    for tIdx in gTools.indices where gTools[tIdx].status == "running" {
+                        gTools[tIdx] = settled(gTools[tIdx])
+                        changed = true
+                    }
+                    if changed {
+                        turns[i].segments[sIdx] = .toolGroup(id: gId, turnKey: gKey, tools: gTools)
+                    }
+                case let .thinking(segId, segKey, segText, segDone) where !segDone:
+                    turns[i].segments[sIdx] = .thinking(id: segId, turnKey: segKey, text: segText, completed: true)
+                case let .markdown(segId, segKey, segText, segDone) where !segDone:
+                    turns[i].segments[sIdx] = .markdown(id: segId, turnKey: segKey, text: segText, completed: true)
+                default:
+                    break
+                }
+            }
+        }
+    }
+
     /// Folds raw event envelopes into coalesced `ChatTurn` view models off the main thread
     /// with zero UI mutations, zero haptics, and zero redundant RPC triggers.
     public static func build(from events: [AgentEventEnvelope], prewarmMarkdown: Bool = true) -> BuiltConversationSnapshot {
@@ -236,6 +289,8 @@ public enum ChatTurnReducer {
         var focusText: String?
 
         for evt in events {
+            // Strictly deduplicate overlapping event batches by monotonic sequence number
+            if evt.sequence > 0 && evt.sequence <= lastSeq { continue }
             if evt.sequence > lastSeq { lastSeq = evt.sequence }
             switch evt.payload {
             case .userMessage, .thinkingDelta, .textDelta, .toolCall, .stepsUpdated, .syncNotice:
@@ -270,6 +325,10 @@ public enum ChatTurnReducer {
             case let .runStateChanged(state, focus, _):
                 runState = state
                 focusText = focus.isEmpty ? state.displayText : focus
+                if state == .idle || state == .error {
+                    let wasAborted = state == .error || focus.contains("中止") || focus.contains("取消") || focus.contains("终止")
+                    settleActiveItems(in: &turns, aborted: wasAborted)
+                }
 
             case .artifactUpdated, .diffSummary, .unknown:
                 break
@@ -977,8 +1036,30 @@ public final class AgyAppStore {
         }
     }
 
-    public func createConversation(in projectId: String? = nil, title: String = "新对话", initialPrompt: String = "") async {
-        guard let host = activeHost, let baseURL = transport.activeBaseURL else { return }
+    /// Opens an instant zero-latency draft canvas inside `projectId` without creating empty
+    /// "未命名对话" shells on the host. Sending the first prompt creates & starts the conversation
+    /// natively inside that exact Desktop Antigravity project folder in one atomic call.
+    public func beginNewConversationDraft(in projectId: String? = nil) {
+        let targetProjectId = projectId ?? activeProjectId ?? projects.first?.id ?? "outside-of-project"
+        eventStreamTask?.cancel()
+        activeProjectId = targetProjectId
+        expandedProjectIds.insert(targetProjectId)
+        activeConversationId = nil
+        turns = []
+        pendingApproval = nil
+        pendingQuestion = nil
+        subagents = []
+        activeRunState = .idle
+        activeRunStartedAt = nil
+        activeFocusText = "准备在 \(projects.first(where: { $0.id == targetProjectId })?.name ?? "当前项目") 新建对话"
+        bannerError = nil
+        isShowingSidebarDrawer = false
+        AgyHaptics.lightTap()
+    }
+
+    @discardableResult
+    public func createConversation(in projectId: String? = nil, title: String = "新对话", initialPrompt: String = "") async -> ConversationItem? {
+        guard let host = activeHost, let baseURL = transport.activeBaseURL else { return nil }
         let targetProjectId = projectId ?? activeProjectId ?? projects.first?.id ?? "outside-of-project"
         activeProjectId = targetProjectId
         expandedProjectIds.insert(targetProjectId)
@@ -1005,6 +1086,7 @@ public final class AgyAppStore {
             await localStore.saveConversations(conversations, hostId: host.hostId)
             await selectConversation(resp.conversation.id, startStream: true)
             AgyHaptics.lightTap()
+            return resp.conversation
         } catch AgyAPIError.unauthorized {
             // Seamlessly re-authenticate on trusted LAN if bridge was reset
             if transport.status.track == .lanBonjour,
@@ -1014,11 +1096,13 @@ public final class AgyAppStore {
                 hosts = await localStore.loadHosts()
                 activeHost = newProfile
                 await connect(to: newProfile)
-                return
+                return nil
             }
             bannerError = AgyAPIError.unauthorized.localizedDescription
+            return nil
         } catch {
             bannerError = error.localizedDescription
+            return nil
         }
     }
 
@@ -1301,9 +1385,13 @@ public final class AgyAppStore {
         var shouldRefreshConversations = false
         var urgentLiveActivityUpdate = false
         var maxSeq = lastSeenSeqByConv[expectedConvId] ?? 0
+        var appliedAny = false
 
         for evt in batch {
+            // Strictly drop already-applied sequence envelopes across SSE reconnects / network switches
+            if evt.sequence > 0 && evt.sequence <= maxSeq { continue }
             if evt.sequence > maxSeq { maxSeq = evt.sequence }
+            appliedAny = true
             applySingleEvent(
                 evt,
                 into: &workingTurns,
@@ -1313,6 +1401,7 @@ public final class AgyAppStore {
                 urgentLiveActivityUpdate: &urgentLiveActivityUpdate
             )
         }
+        guard appliedAny else { return }
 
         lastSeenSeqByConv[expectedConvId] = maxSeq
         self.turns = workingTurns
@@ -1395,6 +1484,10 @@ public final class AgyAppStore {
                 if activeRunStartedAt == nil { activeRunStartedAt = Date() }
             } else if state == .idle || state == .error {
                 activeRunStartedAt = nil
+                pendingApproval = nil
+                pendingQuestion = nil
+                let wasAborted = state == .error || focus.contains("中止") || focus.contains("取消") || focus.contains("终止")
+                ChatTurnReducer.settleActiveItems(in: &workingTurns, aborted: wasAborted)
             }
             if let idx = conversations.firstIndex(where: { $0.id == evt.conversationId }) {
                 conversations[idx].runState = state
@@ -1418,9 +1511,50 @@ public final class AgyAppStore {
     public func sendCurrentPrompt() async {
         let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+
+        // Draft mode: atomically create & launch the conversation directly inside the target Desktop
+        // Antigravity project folder via ConversationService.CreateConversation(projectId, prompt)!
         if activeConversationId == nil {
-            await createConversation(title: String(trimmed.prefix(28)))
+            let refs = contextReferences
+            let refPrefix = refs.isEmpty
+                ? ""
+                : "参考上下文：\n" + refs.map { "- \($0.displayLabel) (\($0.value))" }.joined(separator: "\n") + "\n\n"
+            let fullPrompt = "\(refPrefix)\(trimmed)"
+            let draftTitle = String(trimmed.prefix(34))
+
+            composerText = ""
+            contextReferences = []
+            bannerError = nil
+            lastLocalPromptSentAt = Date()
+            activeRunState = .running
+            activeRunStartedAt = Date()
+            activeFocusText = "正在桌面端创建并启动对话..."
+            AgyHaptics.mediumTap()
+
+            var optimistic = ChatTurn(id: "draft_\(UUID().uuidString.lowercased())", role: .user, timestampMs: Int64(Date().timeIntervalSince1970 * 1000))
+            optimistic.userText = fullPrompt
+            optimistic.references = refs
+            turns = [optimistic]
+
+            if let created = await createConversation(in: activeProjectId, title: draftTitle, initialPrompt: fullPrompt) {
+                if turns.isEmpty {
+                    turns = [optimistic]
+                }
+                if activeRunState == .idle && created.runState == .running {
+                    activeRunState = .running
+                }
+                return
+            } else {
+                // Restore composer text if creation failed (e.g. offline)
+                composerText = trimmed
+                contextReferences = refs
+                activeRunState = .idle
+                activeRunStartedAt = nil
+                turns = []
+                return
+            }
         }
+
         guard let convId = activeConversationId, let host = activeHost else { return }
 
         let clientMsgId = "msg_\(UUID().uuidString.lowercased())"
@@ -1470,7 +1604,10 @@ public final class AgyAppStore {
         let drafts = await localStore.loadOutbox(hostId: host.hostId)
         pendingOutboxCount = drafts.count
         let session = transport.makePinnedSession(for: host)
-        struct SendResp: Decodable { let accepted: Bool }
+        struct SendResp: Decodable {
+            let accepted: Bool
+            let redirectedConversationId: String?
+        }
 
         for draft in drafts {
             do {
@@ -1479,7 +1616,7 @@ public final class AgyAppStore {
                     "value": $0.value,
                     "displayLabel": $0.displayLabel
                 ] }
-                let _: SendResp = try await api.rpc(
+                let resp: SendResp = try await api.rpc(
                     method: "SendPrompt",
                     body: [
                         "conversationId": draft.conversationId,
@@ -1498,6 +1635,10 @@ public final class AgyAppStore {
                 if let idx = turns.firstIndex(where: { $0.id == draft.clientMsgId }) {
                     turns[idx].isPendingOutbox = false
                 }
+                if let redirected = resp.redirectedConversationId, !redirected.isEmpty, redirected != draft.conversationId {
+                    await refreshConversations()
+                    await selectConversation(redirected, startStream: true)
+                }
             } catch {
                 bannerError = "离线队列待重试：\(error.localizedDescription)"
                 break
@@ -1508,6 +1649,21 @@ public final class AgyAppStore {
 
     public func cancelActiveRun() async {
         guard let convId = activeConversationId, let host = activeHost, let baseURL = transport.activeBaseURL else { return }
+        // Immediate optimistic local stop: clear spinners, approvals, and button state at 0ms
+        var settledTurns = self.turns
+        ChatTurnReducer.settleActiveItems(in: &settledTurns, aborted: true)
+        self.turns = settledTurns
+        self.activeRunState = .idle
+        self.activeFocusText = "已中止"
+        self.activeRunStartedAt = nil
+        self.pendingApproval = nil
+        self.pendingQuestion = nil
+        if let idx = conversations.firstIndex(where: { $0.id == convId }) {
+            conversations[idx].runState = .idle
+        }
+        syncLiveActivityIfNeeded(force: true)
+        AgyHaptics.mediumTap()
+
         let session = transport.makePinnedSession(for: host)
         struct CancelResp: Decodable { let cancelled: Bool }
         _ = try? await api.rpc(
@@ -1518,7 +1674,6 @@ public final class AgyAppStore {
             usingRelay: transport.usingE2EERelay,
             session: session
         ) as CancelResp
-        AgyHaptics.mediumTap()
     }
 
     public func submitApproval(decision: ApprovalDecision, reason: String = "") async {

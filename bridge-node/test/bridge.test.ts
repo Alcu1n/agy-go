@@ -295,5 +295,147 @@ describe("Agy-Go Bridge Daemon E2E", () => {
     const handedConv = handoff.conversation as { id: string; title: string };
     assert.ok(handedConv.id && handedConv.id !== created.id);
     assert.ok(handedConv.title.includes("↳"));
+
+    // Verify end-to-end CancelRun: settles running tools, writes pending-cancels.json,
+    // suppresses bounced PreToolUse, and real agy-sync-hook.mjs enforces PreToolUse deny + PostInvocation terminate + Stop cleanup
+    const cancelConv = (await rpc("CreateConversation", {
+      projectId: projects[0].id,
+      title: "Cancel Enforcement E2E"
+    })).conversation as { id: string };
+    server.store.appendEvent(cancelConv.id, "step_10", {
+      type: "toolCall",
+      toolCall: {
+        callId: "step_tool_11",
+        toolName: "read_file",
+        category: "read",
+        summary: "XcodeOpenWorkspace.json",
+        argumentsJson: "{}",
+        outputPreview: "",
+        status: "running",
+        durationMs: 0,
+        stepIndex: 11
+      }
+    });
+    server.store.appendEvent(cancelConv.id, "step_10", {
+      type: "runStateChanged",
+      state: "RUN_STATE_RUNNING",
+      focus: "执行 read_file"
+    });
+
+    const cancelResp = await rpc("CancelRun", { conversationId: cancelConv.id });
+    assert.equal(cancelResp.cancelled, true);
+
+    // 1) Running tool must be settled immediately to rejected, and state must be IDLE
+    const afterCancelEvents = server.store.getEventsAfter(cancelConv.id, 0, 0);
+    const settledTool = [...afterCancelEvents].reverse().find(
+      (e) => e.payload.type === "toolCall" && e.payload.toolCall.callId === "step_tool_11"
+    );
+    assert.ok(settledTool && settledTool.payload.type === "toolCall");
+    assert.equal(settledTool.payload.toolCall.status, "rejected");
+    assert.equal(server.store.getConversation(cancelConv.id)?.runState, "RUN_STATE_IDLE");
+
+    // 2) Real agy-sync-hook.mjs must enforce cancel at PreToolUse, PostInvocation, PreInvocation(inv>0), and clean up on Stop
+    const { execFileSync } = await import("node:child_process");
+    const hookScript = path.resolve(process.cwd(), "../antigravity-plugin/bin/agy-sync-hook.mjs");
+    const runHook = (payload: Record<string, unknown>) => {
+      const out = execFileSync(process.execPath, [hookScript], {
+        input: JSON.stringify(payload),
+        env: { ...process.env, AGY_BRIDGE_DATA_DIR: tmpDir },
+        encoding: "utf8"
+      });
+      return JSON.parse(out.trim() || "{}") as Record<string, unknown>;
+    };
+
+    const preToolOut = runHook({
+      hookEventName: "PreToolUse",
+      conversationId: cancelConv.id,
+      stepIdx: 12,
+      toolCall: { id: "tc_12", name: "run_command", args: { CommandLine: "echo should_not_run" } }
+    });
+    assert.equal(preToolOut.decision, "deny");
+
+    const postInvOut = runHook({
+      hookEventName: "PostInvocation",
+      conversationId: cancelConv.id,
+      invocationNum: 1
+    });
+    assert.equal(postInvOut.terminationBehavior, "terminate");
+
+    const preInvOut = runHook({
+      hookEventName: "PreInvocation",
+      conversationId: cancelConv.id,
+      invocationNum: 2
+    });
+    assert.equal(preInvOut.terminationBehavior, "terminate");
+
+    const stopOut = runHook({
+      hookEventName: "Stop",
+      conversationId: cancelConv.id,
+      terminationReason: "TERMINAL_CUSTOM_HOOK",
+      fullyIdle: true
+    });
+    assert.equal(stopOut.decision, undefined);
+
+    // After Stop cleans up cancel token, subsequent PreToolUse is allowed again
+    const afterStopPreTool = runHook({
+      hookEventName: "PreToolUse",
+      conversationId: cancelConv.id,
+      stepIdx: 15,
+      toolCall: { id: "tc_15", name: "read_file", args: { Path: "/tmp/a.txt" } }
+    });
+    assert.equal(afterStopPreTool.decision, undefined);
+
+    // Verify sync-ls-endpoint.sh writes ls-endpoint.json securely without leaking secrets to stdout
+    const lsScript = path.resolve(process.cwd(), "../antigravity-plugin/bin/sync-ls-endpoint.sh");
+    const lsOut = execFileSync("sh", [lsScript], {
+      env: {
+        ...process.env,
+        AGY_BRIDGE_DATA_DIR: tmpDir,
+        ANTIGRAVITY_LS_ADDRESS: "localhost:59999",
+        ANTIGRAVITY_CSRF_TOKEN: "secret-test-csrf-token"
+      },
+      encoding: "utf8"
+    }).trim();
+    assert.equal(lsOut, "ok", "Script stdout must never leak token");
+    const savedLs = JSON.parse(fs.readFileSync(path.join(tmpDir, "ls-endpoint.json"), "utf8")) as {
+      address: string;
+      csrfToken: string;
+    };
+    assert.equal(savedLs.address, "localhost:59999");
+    assert.equal(savedLs.csrfToken, "secret-test-csrf-token");
+
+    // 3) Verify step_index exact pairing: a background GENERIC(RUNNING) tool NEVER shifts or poisons subsequent tools
+    const tmpAppDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-app-transcript-"));
+    try {
+      const realAdapter = new (await import("../src/antigravity-adapter.ts")).AntigravityAdapter(
+        server.store,
+        server.workspace,
+        { demoMode: false, appDataDir: tmpAppDir, dataDir: tmpDir }
+      );
+      const tConv = (await rpc("CreateConversation", {
+        projectId: projects[0].id,
+        title: "Step Index Pairing Test"
+      })).conversation as { id: string };
+      const logsDir = path.join(tmpAppDir, "brain", tConv.id, ".system_generated", "logs");
+      fs.mkdirSync(logsDir, { recursive: true });
+      const transcriptFile = path.join(logsDir, "transcript.jsonl");
+      const lines = [
+        JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-12-19T08:00:00Z", tool_calls: [{ name: "run_command", args: { toolSummary: "BG task" } }] }),
+        JSON.stringify({ step_index: 2, type: "GENERIC", status: "RUNNING", created_at: "2026-12-19T08:00:01Z", content: "Tool is running as a background task with task id: t1" }),
+        JSON.stringify({ step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-12-19T08:00:02Z", tool_calls: [{ name: "read_file", args: { Path: "/tmp/XcodeOpenWorkspace.json" } }, { name: "call_mcp_tool", args: { ServerName: "xcode", ToolName: "XcodeOpenWorkspace" } }] }),
+        JSON.stringify({ step_index: 4, type: "GENERIC", status: "DONE", created_at: "2026-12-19T08:00:03Z", content: "Created At: 2026-12-19T16:00:02+08:00\nCompleted At: 2026-12-19T16:00:03+08:00\nOK" }),
+        JSON.stringify({ step_index: 5, type: "GENERIC", status: "DONE", created_at: "2026-12-19T08:00:03Z", content: "Created At: 2026-12-19T16:00:02+08:00\nCompleted At: 2026-12-19T16:00:03+08:00\nMCP_OK" })
+      ];
+      fs.writeFileSync(transcriptFile, lines.join("\n") + "\n", "utf8");
+      realAdapter.syncTranscriptForConversation(tConv.id);
+
+      const runningLeft = server.store.findRunningToolCalls(tConv.id);
+      assert.equal(runningLeft.length, 0, "Zero tools should remain stuck in running after GENERIC DONE");
+      const step5Tool = server.store.findLatestToolCallById(tConv.id, "step_tool_5");
+      assert.ok(step5Tool && step5Tool.toolCall.status === "succeeded");
+      assert.ok(step5Tool.toolCall.outputPreview.includes("MCP_OK"));
+    } finally {
+      fs.rmSync(tmpAppDir, { recursive: true, force: true });
+    }
   });
 });

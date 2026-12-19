@@ -279,7 +279,8 @@ export class AgyBridgeServer {
       pairingQrJson: JSON.stringify(qr),
       spkiSha256: this.security.identity.spkiSha256,
       desktopLockedConversations: this.adapter.listDesktopLockedConversations(),
-      desktopRelays: this.adapter.listActiveDesktopRelays()
+      desktopRelays: this.adapter.listActiveDesktopRelays(),
+      lsEndpointReady: this.adapter.isDesktopLsEndpointReady()
     };
   }
 

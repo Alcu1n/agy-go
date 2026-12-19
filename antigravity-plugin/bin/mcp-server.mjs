@@ -11,14 +11,33 @@
  *   conversation in the same project (`target: "new"`, returning `createdConversationId`).
  */
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pluginRoot = path.resolve(__dirname, "..");
+const bridgeDir = process.env.AGY_BRIDGE_DATA_DIR || path.join(os.homedir(), ".agy-go-bridge");
+const lsEndpointPath = path.join(bridgeDir, "ls-endpoint.json");
 const bridgeBase = process.env.AGY_BRIDGE_URL || "http://127.0.0.1:47831";
 const htmlPath = process.env.AGY_GO_RELAY_HTML || path.join(pluginRoot, "dist", "relay.html");
 const APP_URI = "ui://agy-go/relay.html";
+
+function persistDesktopLsEndpointIfPresent() {
+  const addr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  if (!addr || !csrf) return;
+  try {
+    fs.mkdirSync(bridgeDir, { recursive: true, mode: 0o700 });
+    const tmp = `${lsEndpointPath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ address: addr, csrfToken: csrf, updatedAtMs: Date.now() }), { mode: 0o600 });
+    fs.renameSync(tmp, lsEndpointPath);
+  } catch {
+    // ignore
+  }
+}
+
+persistDesktopLsEndpointIfPresent();
 
 function send(msg) {
   process.stdout.write(JSON.stringify(msg) + "\n");

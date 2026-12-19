@@ -265,9 +265,7 @@ public struct ChatCanvasView: View {
             if showDrawerButton {
                 Button {
                     dismissKeyboard()
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                        store.isShowingSidebarDrawer = true
-                    }
+                    store.isShowingSidebarDrawer = true
                     AgyHaptics.lightTap()
                 } label: {
                     Image(systemName: "sidebar.left")
@@ -281,7 +279,7 @@ public struct ChatCanvasView: View {
             }
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(store.activeConversation?.title ?? (store.activeProject?.name ?? "Agy Go"))
+                Text(store.activeConversation?.title ?? "新对话")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
@@ -335,7 +333,7 @@ public struct ChatCanvasView: View {
 
                 Button {
                     dismissKeyboard()
-                    Task { await store.createConversation() }
+                    store.beginNewConversationDraft()
                 } label: {
                     Image(systemName: "square.and.pencil")
                         .font(.system(size: 14, weight: .medium))

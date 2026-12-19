@@ -430,4 +430,95 @@ final class AgyGoTests: XCTestCase {
             XCTFail("Expected syncNotice segment at index 5")
         }
     }
+
+    @MainActor
+    func testGaussianBackdropBlurDrivesLinearRadiusAndSelfHeals() {
+        let backdrop = GaussianBackdropUIView(blurRadius: 0)
+        backdrop.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        backdrop.layoutIfNeeded()
+        XCTAssertTrue(backdrop.isUsingNativeGaussianBlur)
+
+        backdrop.setBlurRadius(19.0)
+        backdrop.setBlurRadius(38.0)
+
+        guard let backdropLayer = backdrop.subviews.first?.layer,
+              let filters = backdropLayer.filters as? [NSObject],
+              let activeFilter = filters.first else {
+            XCTFail("Expected native gaussianBlur filter on backdrop layer")
+            return
+        }
+        let radius = activeFilter.value(forKey: "inputRadius") as? CGFloat
+        XCTAssertEqual(radius ?? -1, 38.0, accuracy: 0.01)
+        XCTAssertEqual(backdropLayer.value(forKey: "scale") as? CGFloat ?? -1, 1.0, accuracy: 0.01)
+        XCTAssertGreaterThanOrEqual(filters.count, 1)
+
+        // KVO guard must restore gaussianBlur filter stack if UIKit resets it during presentation transitions
+        backdropLayer.filters = nil
+        let restored = (backdropLayer.filters as? [NSObject]) ?? []
+        XCTAssertEqual(restored.count, filters.count)
+        XCTAssertTrue(restored.first === activeFilter)
+    }
+
+    func testChatTurnReducerDeduplicatesSequencesAndSettlesSpinnersOnCancel() {
+        let convId = "conv_cancel_dedup"
+        let textEvt = AgentEventEnvelope(
+            sequence: 10,
+            timestampMs: 1_700_000_000_000,
+            conversationId: convId,
+            turnId: "step_387",
+            payload: .textDelta(delta: "正在执行模拟器全量单元测试。", completed: true)
+        )
+        let runningToolEvt = AgentEventEnvelope(
+            sequence: 11,
+            timestampMs: 1_700_000_000_100,
+            conversationId: convId,
+            turnId: "step_398",
+            payload: .toolCall(ToolCallRecord(
+                callId: "step_tool_399",
+                toolName: "call_mcp_tool",
+                category: "mcp",
+                summary: "xcode/XcodeOpenWorkspace",
+                argumentsJson: "{}",
+                outputPreview: "",
+                status: "running",
+                durationMs: 0
+            ))
+        )
+        let openThinkingEvt = AgentEventEnvelope(
+            sequence: 12,
+            timestampMs: 1_700_000_000_150,
+            conversationId: convId,
+            turnId: "step_398",
+            payload: .thinkingDelta(delta: "思考中...", completed: false)
+        )
+        let cancelIdleEvt = AgentEventEnvelope(
+            sequence: 13,
+            timestampMs: 1_700_000_000_500,
+            conversationId: convId,
+            turnId: "cancel_1",
+            payload: .runStateChanged(state: .idle, focus: "已中止", errorMessage: nil)
+        )
+
+        // Feed duplicate sequence 10 three times (simulating overlapping SSE reconnect batches)
+        let snap = ChatTurnReducer.build(
+            from: [textEvt, textEvt, textEvt, runningToolEvt, openThinkingEvt, cancelIdleEvt],
+            prewarmMarkdown: false
+        )
+
+        XCTAssertEqual(snap.turns.count, 1)
+        let assistant = snap.turns[0]
+        // Text must appear ONCE, never tripled!
+        XCTAssertEqual(assistant.assistantMarkdown, "正在执行模拟器全量单元测试。")
+        XCTAssertEqual(assistant.toolCalls.first?.status, "rejected")
+        XCTAssertEqual(assistant.toolCalls.first?.outputPreview, "任务已中止")
+        XCTAssertTrue(assistant.thinkingCompleted)
+        for seg in assistant.segments {
+            if case let .toolGroup(_, _, tools) = seg {
+                XCTAssertTrue(tools.allSatisfy { $0.status == "rejected" })
+            }
+            if case let .thinking(_, _, _, done) = seg {
+                XCTAssertTrue(done)
+            }
+        }
+    }
 }

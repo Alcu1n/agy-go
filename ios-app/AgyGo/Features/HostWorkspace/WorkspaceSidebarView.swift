@@ -264,11 +264,9 @@ public struct WorkspaceSidebarView: View {
                 }
                 .buttonStyle(.plain)
 
-                // Quick New Conversation directly inside this Project Folder (syncs to desktop)
+                // Quick New Conversation directly inside this Project Folder (instant draft -> native desktop sync on send)
                 Button {
-                    Task {
-                        await store.createConversation(in: project.id, title: "新对话")
-                    }
+                    store.beginNewConversationDraft(in: project.id)
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 12, weight: .semibold))

@@ -736,7 +736,7 @@ private struct MarkdownBlockView: View, Equatable {
         }
     }
 
-    private static let previewableExtensions: Set<String> = [
+    private nonisolated static let previewableExtensions: Set<String> = [
         "swift", "ts", "tsx", "mts", "js", "jsx", "mjs", "cjs",
         "go", "py", "rs", "c", "h", "cpp", "hpp", "m", "mm",
         "java", "kt", "rb", "php", "sql", "json", "jsonc",
@@ -749,7 +749,7 @@ private struct MarkdownBlockView: View, Equatable {
 
     /// Turns inline backtick file references like `` `ChatCanvasView.swift` `` or `` `src/server.ts#L10-L20` ``
     /// into clickable `agyfile://` links so tapping any mentioned file in chat opens the native previewer.
-    static func linkifyInlineFileMentions(_ text: String) -> String {
+    nonisolated static func linkifyInlineFileMentions(_ text: String) -> String {
         guard text.contains("`") else { return text }
         var output = ""
         output.reserveCapacity(text.utf8.count + 32)
@@ -801,7 +801,7 @@ private struct MarkdownBlockView: View, Equatable {
         return output
     }
 
-    static func isLikelyFileReference(_ token: String) -> Bool {
+    nonisolated static func isLikelyFileReference(_ token: String) -> Bool {
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               trimmed.count <= 180,

@@ -95,6 +95,7 @@ export class AntigravityAdapter {
   private readonly relayStateFilePath: string;
   private readonly hookEventsFilePath: string;
   private readonly pendingPromptsFilePath: string;
+  private readonly pendingCancelsFilePath: string;
   private readonly lsEndpointFilePath: string;
   private readonly onPushEvent?: AntigravityAdapterOptions["onPushEvent"];
 
@@ -108,7 +109,8 @@ export class AntigravityAdapter {
   // Real-time transcript & hook watchers
   private readonly transcriptFileCursors: Map<string, { size: number; mtimeMs: number; offset: number; remainder: string; lastStepIndex: number }> = new Map();
   private readonly seenTranscriptKeys: Map<string, Set<string>> = new Map();
-  private readonly pendingToolsByConv: Map<string, PendingTranscriptTool[]> = new Map();
+  private readonly pendingToolsByConv: Map<string, Map<number, PendingTranscriptTool>> = new Map();
+  private readonly cancellingConvs: Map<string, number> = new Map();
   private readonly transcriptWatchers: Map<string, fs.FSWatcher> = new Map();
   private readonly transcriptDebounceTimers: Map<string, NodeJS.Timeout> = new Map();
   private readonly liveStreamRefCount: Map<string, number> = new Map();
@@ -139,6 +141,8 @@ export class AntigravityAdapter {
   private cachedLockedConvs: Array<{ conversationId: string; title: string; projectId: string; updatedAtMs: number }> = [];
   private cachedLockedAtMs = 0;
   private resolvedAgyBin: string | null = null;
+  private lsEndpointHealthy = false;
+  private lsEndpointFailureCount = 0;
 
   constructor(store: EventStore, workspace: WorkspaceEngine, opts: AntigravityAdapterOptions = {}) {
     this.store = store;
@@ -150,6 +154,7 @@ export class AntigravityAdapter {
     this.relayStateFilePath = path.join(this.bridgeDataDir, "relay-state.json");
     this.hookEventsFilePath = path.join(this.bridgeDataDir, "hook-events.jsonl");
     this.pendingPromptsFilePath = path.join(this.bridgeDataDir, "pending-mobile-prompts.json");
+    this.pendingCancelsFilePath = path.join(this.bridgeDataDir, "pending-cancels.json");
     this.lsEndpointFilePath = path.join(this.bridgeDataDir, "ls-endpoint.json");
     this.onPushEvent = opts.onPushEvent;
   }
@@ -227,6 +232,22 @@ export class AntigravityAdapter {
     };
   }
 
+  public isDesktopLsEndpointReady(): boolean {
+    return this.lsEndpointHealthy && Boolean(this.getDesktopLsCredentials());
+  }
+
+  private invalidateDesktopLsCredentials(): void {
+    this.lsEndpointHealthy = false;
+    this.lsEndpointFailureCount = 0;
+    try {
+      if (fs.existsSync(this.lsEndpointFilePath)) {
+        fs.unlinkSync(this.lsEndpointFilePath);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   private persistRelayStateSnapshot(): void {
     if (this.demoMode) return;
     try {
@@ -240,7 +261,8 @@ export class AntigravityAdapter {
           updatedAtMs: Date.now(),
           pid: process.pid,
           desktopLockedIds: locked,
-          activeRelayConvIds: activeRelays
+          activeRelayConvIds: activeRelays,
+          lsEndpointReady: this.isDesktopLsEndpointReady()
         }),
         { mode: 0o600 }
       );
@@ -512,6 +534,94 @@ export class AntigravityAdapter {
     } catch {
       // ignore
     }
+  }
+
+  private clearHookMobilePrompts(conversationId: string): void {
+    try {
+      if (!fs.existsSync(this.pendingPromptsFilePath)) return;
+      const data = JSON.parse(fs.readFileSync(this.pendingPromptsFilePath, "utf8")) as Record<string, unknown>;
+      if (!(conversationId in data)) return;
+      delete data[conversationId];
+      const tmp = `${this.pendingPromptsFilePath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
+      fs.renameSync(tmp, this.pendingPromptsFilePath);
+    } catch {
+      // ignore
+    }
+  }
+
+  private writeCancelRequest(conversationId: string, reason: string): void {
+    const now = Date.now();
+    this.cancellingConvs.set(conversationId, now);
+    try {
+      fs.mkdirSync(this.bridgeDataDir, { recursive: true, mode: 0o700 });
+      let data: Record<string, { requestedAtMs: number; reason: string }> = {};
+      if (fs.existsSync(this.pendingCancelsFilePath)) {
+        try {
+          data = JSON.parse(fs.readFileSync(this.pendingCancelsFilePath, "utf8")) || {};
+        } catch {
+          data = {};
+        }
+      }
+      data[conversationId] = { requestedAtMs: now, reason };
+      const tmp = `${this.pendingCancelsFilePath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
+      fs.renameSync(tmp, this.pendingCancelsFilePath);
+    } catch {
+      // ignore
+    }
+  }
+
+  private clearCancelRequest(conversationId: string): void {
+    this.cancellingConvs.delete(conversationId);
+    try {
+      if (!fs.existsSync(this.pendingCancelsFilePath)) return;
+      const data = JSON.parse(fs.readFileSync(this.pendingCancelsFilePath, "utf8")) as Record<string, unknown>;
+      if (!(conversationId in data)) return;
+      delete data[conversationId];
+      const tmp = `${this.pendingCancelsFilePath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
+      fs.renameSync(tmp, this.pendingCancelsFilePath);
+    } catch {
+      // ignore
+    }
+  }
+
+  private isCancelSuppressionActive(conversationId: string): boolean {
+    const at = this.cancellingConvs.get(conversationId);
+    if (!at) return false;
+    if (Date.now() - at > 90_000) {
+      this.clearCancelRequest(conversationId);
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Resolves every orphaned `running` tool call for a conversation so neither Desktop nor Mobile
+   * ever shows stuck spinning indicators after Stop, Cancel, or turn completion.
+   */
+  private settleRunningTools(
+    conversationId: string,
+    finalStatus: "rejected" | "succeeded",
+    fallbackPreview?: string
+  ): number {
+    const stillRunning = this.store.findRunningToolCalls(conversationId);
+    for (const item of stillRunning) {
+      this.store.appendEvent(conversationId, item.turnId, {
+        type: "toolCall",
+        toolCall: {
+          ...item.toolCall,
+          status: finalStatus,
+          outputPreview: item.toolCall.outputPreview || fallbackPreview || (finalStatus === "rejected" ? "任务已中止" : "")
+        }
+      });
+    }
+    const pendingMap = this.pendingToolsByConv.get(conversationId);
+    if (pendingMap && pendingMap.size > 0) {
+      pendingMap.clear();
+    }
+    return stillRunning.length;
   }
 
   private async dispatchNewConversationViaAnyRelay(text: string): Promise<string | null> {
@@ -892,9 +1002,24 @@ export class AntigravityAdapter {
       return;
     }
 
+    if (eventType === "cancel_enforced") {
+      this.settleRunningTools(convId, "rejected", "已从手机端终止");
+      this.focusTextByConv.set(convId, "已中止");
+      return;
+    }
+
     if (eventType === "PreInvocation") {
       const invNum = Number(evt.invocationNum || 0);
       const userInput = extractUserRequestText(String(evt.lastUserInput || ""));
+      if (this.isCancelSuppressionActive(convId)) {
+        const cancelAt = this.cancellingConvs.get(convId) || 0;
+        // Brand-new desktop turn started after prior cancel -> clear stale suppression and resume normally
+        if (invNum === 0 && userInput && (now - cancelAt) > 1200) {
+          this.clearCancelRequest(convId);
+        } else {
+          return;
+        }
+      }
       if (invNum === 0 && userInput) {
         if (!this.consumeRecentMobilePrompt(convId, userInput) && !this.hasRecentHookUserMsg(convId, userInput)) {
           this.recordRecentHookUserMsg(convId, userInput);
@@ -918,6 +1043,9 @@ export class AntigravityAdapter {
     }
 
     if (eventType === "PreToolUse") {
+      if (this.isCancelSuppressionActive(convId)) {
+        return;
+      }
       const tc = evt.toolCall as { id?: string; name?: string; args?: Record<string, unknown> } | undefined;
       const stepIdx = typeof evt.stepIdx === "number" ? evt.stepIdx : -1;
       if (!tc || !tc.name) return;
@@ -997,6 +1125,9 @@ export class AntigravityAdapter {
     }
 
     if (eventType === "mobile_prompt_injected") {
+      if (this.isCancelSuppressionActive(convId)) {
+        return;
+      }
       const commandId = String(evt.commandId || "");
       if (commandId) {
         this.ackDesktopRelayCommand({ commandId, ok: true });
@@ -1013,12 +1144,22 @@ export class AntigravityAdapter {
     if (eventType === "Stop") {
       const errMsg = String(evt.error || "").trim();
       const termReason = String(evt.terminationReason || "");
+      const wasCanceled =
+        termReason === "USER_CANCELED" ||
+        termReason === "TERMINAL_CUSTOM_HOOK" ||
+        this.isCancelSuppressionActive(convId);
       setTimeout(() => {
         if (!this.activeCliRelayConvs.has(convId)) {
           this.syncTranscriptForConversation(convId);
         }
+        this.settleRunningTools(
+          convId,
+          wasCanceled ? "rejected" : "succeeded",
+          wasCanceled ? "任务已中止" : undefined
+        );
+        this.clearCancelRequest(convId);
         const nextState: RunState = termReason === "ERROR" && errMsg ? "RUN_STATE_ERROR" : "RUN_STATE_IDLE";
-        const focus = nextState === "RUN_STATE_ERROR" ? "执行出错" : "就绪";
+        const focus = nextState === "RUN_STATE_ERROR" ? "执行出错" : (wasCanceled ? "已中止" : "就绪");
         this.focusTextByConv.set(convId, focus);
         this.store.appendEvent(convId, `hook_stop_${Date.now()}`, {
           type: "runStateChanged",
@@ -1104,8 +1245,17 @@ export class AntigravityAdapter {
           : (upperStatus.endsWith("_CANCELLING") || upperStatus === "CANCELLING")
             ? "RUN_STATE_CANCELLING"
             : "RUN_STATE_IDLE";
-      const runState: RunState = isLocallyStreaming ? (existing?.runState || "RUN_STATE_RUNNING") : dbRunState;
+      const cancelSuppressed = this.isCancelSuppressionActive(row.conversationId);
+      const rawRunState: RunState = isLocallyStreaming ? (existing?.runState || "RUN_STATE_RUNNING") : dbRunState;
+      const runState: RunState = cancelSuppressed && rawRunState !== "RUN_STATE_IDLE" ? "RUN_STATE_IDLE" : rawRunState;
       const prevState = existing?.runState;
+
+      if (cancelSuppressed && rawRunState === "RUN_STATE_IDLE") {
+        // Desktop fully stopped after cancel -> clear suppression cleanly
+        this.clearCancelRequest(row.conversationId);
+        this.syncTranscriptForConversation(row.conversationId);
+        this.settleRunningTools(row.conversationId, "rejected", "任务已中止");
+      }
 
       const conv: Conversation = {
         id: row.conversationId,
@@ -1131,12 +1281,16 @@ export class AntigravityAdapter {
         activeWatchCandidates.add(row.conversationId);
       }
 
-      if (!isLocallyStreaming && prevState && prevState !== runState &&
+      if (!isLocallyStreaming && !cancelSuppressed && prevState && prevState !== runState &&
           (this.transcriptFileCursors.has(row.conversationId) || this.liveStreamRefCount.has(row.conversationId))) {
         this.syncTranscriptForConversation(row.conversationId);
+        if (runState === "RUN_STATE_IDLE") {
+          const aborted = prevState === "RUN_STATE_CANCELLING";
+          this.settleRunningTools(row.conversationId, aborted ? "rejected" : "succeeded", aborted ? "任务已中止" : undefined);
+        }
         const focus = runState === "RUN_STATE_RUNNING"
           ? (this.focusTextByConv.get(row.conversationId) || "桌面端正在执行...")
-          : "就绪";
+          : (prevState === "RUN_STATE_CANCELLING" ? "已中止" : "就绪");
         this.focusTextByConv.set(row.conversationId, focus);
         this.store.appendEvent(row.conversationId, `desktop_state_${Date.now()}`, {
           type: "runStateChanged",
@@ -1148,7 +1302,9 @@ export class AntigravityAdapter {
 
     // 2. Overlay live state (title/pinned/starred/archived/runState) from running ConversationService if available
     const lsCreds = this.getDesktopLsCredentials();
-    if (lsCreds) {
+    if (!lsCreds) {
+      this.lsEndpointHealthy = false;
+    } else {
       try {
         const res = await fetch(`http://${lsCreds.address}/product.v1.ConversationService/ListConversations`, {
           method: "POST",
@@ -1161,6 +1317,8 @@ export class AntigravityAdapter {
           signal: AbortSignal.timeout(1800)
         });
         if (res.ok) {
+          this.lsEndpointHealthy = true;
+          this.lsEndpointFailureCount = 0;
           const data = (await res.json()) as {
             conversations?: Array<{
               id: string;
@@ -1171,7 +1329,18 @@ export class AntigravityAdapter {
           };
           for (const item of data.conversations || []) {
             const existing = this.store.getConversation(item.id);
-            const rawProjId = item.metadata?.projectId || existing?.projectId || "outside-of-project";
+            const lsProjId = item.metadata?.projectId || "";
+            if (lsProjId === "default-cli-project" && !existing) {
+              // Skip orphaned legacy CLI-only sessions not mapped to any desktop project folder
+              continue;
+            }
+            const rawProjId =
+              (lsProjId && lsProjId !== "default-cli-project")
+                ? lsProjId
+                : (existing?.projectId && existing.projectId !== "default-cli-project" ? existing.projectId : "");
+            if (!rawProjId || rawProjId === "default-cli-project") {
+              continue;
+            }
             if (!this.store.getProject(rawProjId)) {
               this.workspace.registerWorkspace(
                 "",
@@ -1179,8 +1348,15 @@ export class AntigravityAdapter {
                 rawProjId === "outside-of-project" ? "Scratchpad · 自由对话" : `Project ${rawProjId.slice(0, 6)}`
               );
             }
-            const nextState = mapLsRunState(item.state?.runState);
+            const cancelSuppressed = this.isCancelSuppressionActive(item.id);
+            const rawNextState = mapLsRunState(item.state?.runState);
+            const nextState: RunState = cancelSuppressed && rawNextState !== "RUN_STATE_IDLE" ? "RUN_STATE_IDLE" : rawNextState;
             const prevState = existing?.runState;
+            if (cancelSuppressed && rawNextState === "RUN_STATE_IDLE") {
+              this.clearCancelRequest(item.id);
+              this.syncTranscriptForConversation(item.id);
+              this.settleRunningTools(item.id, "rejected", "任务已中止");
+            }
             const conv: Conversation = {
               id: item.id,
               projectId: rawProjId,
@@ -1203,18 +1379,30 @@ export class AntigravityAdapter {
             if (nextState === "RUN_STATE_RUNNING") {
               activeWatchCandidates.add(item.id);
             }
-            if (prevState && prevState !== nextState && this.transcriptFileCursors.has(item.id)) {
+            if (!cancelSuppressed && prevState && prevState !== nextState && this.transcriptFileCursors.has(item.id)) {
               this.syncTranscriptForConversation(item.id);
+              if (nextState === "RUN_STATE_IDLE") {
+                const aborted = prevState === "RUN_STATE_CANCELLING";
+                this.settleRunningTools(item.id, aborted ? "rejected" : "succeeded", aborted ? "任务已中止" : undefined);
+              }
               this.store.appendEvent(item.id, `ls_state_${Date.now()}`, {
                 type: "runStateChanged",
                 state: nextState,
-                focus: nextState === "RUN_STATE_RUNNING" ? "桌面端正在运行..." : "就绪"
+                focus: nextState === "RUN_STATE_RUNNING" ? "桌面端正在运行..." : (prevState === "RUN_STATE_CANCELLING" ? "已中止" : "就绪")
               });
             }
           }
+        } else if (res.status === 401 || res.status === 403) {
+          // Antigravity Desktop restarted with a fresh CSRF token -> clear stale endpoint so hooks re-register it
+          this.invalidateDesktopLsCredentials();
         }
       } catch {
-        // LS unavailable
+        this.lsEndpointFailureCount++;
+        if (this.lsEndpointFailureCount >= 3) {
+          this.invalidateDesktopLsCredentials();
+        } else {
+          this.lsEndpointHealthy = false;
+        }
       }
     }
 
@@ -1257,6 +1445,12 @@ export class AntigravityAdapter {
       stat = fs.statSync(transcriptPath);
     } catch {
       return;
+    }
+
+    // Late-attach fs.watch once Desktop creates `.system_generated/logs/transcript.jsonl` for brand-new sessions
+    if (!this.transcriptWatchers.has(conversationId) &&
+        (this.liveStreamRefCount.has(conversationId) || this.store.getConversation(conversationId)?.runState === "RUN_STATE_RUNNING")) {
+      this.ensureTranscriptWatcher(conversationId);
     }
 
     // Auto-upgrade legacy v1 mirrored events to v2 rich timeline once (only when real transcript exists)
@@ -1302,7 +1496,7 @@ export class AntigravityAdapter {
 
     let pendingTools = this.pendingToolsByConv.get(conversationId);
     if (!pendingTools) {
-      pendingTools = [];
+      pendingTools = new Map<number, PendingTranscriptTool>();
       this.pendingToolsByConv.set(conversationId, pendingTools);
     }
 
@@ -1313,7 +1507,7 @@ export class AntigravityAdapter {
       let lastStepIndex = memCursor ? memCursor.lastStepIndex : -1;
 
       if (!isIncrementalTail) {
-        pendingTools.length = 0;
+        pendingTools.clear();
       }
 
       let chunkText = "";
@@ -1374,7 +1568,11 @@ export class AntigravityAdapter {
         }
 
         if (type === "USER_INPUT") {
-          pendingTools.length = 0;
+          if (isIncrementalTail) {
+            this.settleRunningTools(conversationId, "succeeded");
+            this.clearCancelRequest(conversationId);
+          }
+          pendingTools.clear();
           const cleanText = extractUserRequestText(String(obj.content || ""));
           if (cleanText) {
             const skipDup =
@@ -1396,6 +1594,7 @@ export class AntigravityAdapter {
 
         if (type === "PLANNER_RESPONSE") {
           const turnId = `step_${stepIdx}`;
+          const cancelSuppressed = this.isCancelSuppressionActive(conversationId);
           const thinking = String(obj.thinking || "").trim();
           const content = String(obj.content || "").trim();
           const toolCalls = Array.isArray(obj.tool_calls)
@@ -1433,7 +1632,7 @@ export class AntigravityAdapter {
               const focus = cleanArgString(args.focus);
               if (focus) {
                 this.focusTextByConv.set(conversationId, focus);
-                if (isIncrementalTail) {
+                if (isIncrementalTail && !cancelSuppressed) {
                   this.store.appendEvent(conversationId, turnId, {
                     type: "runStateChanged",
                     state: "RUN_STATE_RUNNING",
@@ -1442,16 +1641,18 @@ export class AntigravityAdapter {
                   emittedAny = true;
                 }
               }
-              pendingTools.push({
-                callId,
-                turnId,
-                toolName,
-                summary: focus || "focus",
-                argumentsJson: "{}",
-                category: "agent",
-                hidden: true,
-                startedAtMs: Date.parse(createdAt) || Date.now()
-              });
+              if (predictedGenericIdx >= 0) {
+                pendingTools.set(predictedGenericIdx, {
+                  callId,
+                  turnId,
+                  toolName,
+                  summary: focus || "focus",
+                  argumentsJson: "{}",
+                  category: "agent",
+                  hidden: true,
+                  startedAtMs: Date.parse(createdAt) || Date.now()
+                });
+              }
               continue;
             }
 
@@ -1464,30 +1665,34 @@ export class AntigravityAdapter {
                 });
                 emittedAny = true;
               }
-              pendingTools.push({
-                callId,
-                turnId,
-                toolName,
-                summary: "steps",
-                argumentsJson: "{}",
-                category: "agent",
-                hidden: true,
-                startedAtMs: Date.parse(createdAt) || Date.now()
-              });
+              if (predictedGenericIdx >= 0) {
+                pendingTools.set(predictedGenericIdx, {
+                  callId,
+                  turnId,
+                  toolName,
+                  summary: "steps",
+                  argumentsJson: "{}",
+                  category: "agent",
+                  hidden: true,
+                  startedAtMs: Date.parse(createdAt) || Date.now()
+                });
+              }
               continue;
             }
 
             if (isInternalHiddenTool(toolName, args)) {
-              pendingTools.push({
-                callId,
-                turnId,
-                toolName,
-                summary: toolName,
-                argumentsJson: "{}",
-                category: "mcp",
-                hidden: true,
-                startedAtMs: Date.parse(createdAt) || Date.now()
-              });
+              if (predictedGenericIdx >= 0) {
+                pendingTools.set(predictedGenericIdx, {
+                  callId,
+                  turnId,
+                  toolName,
+                  summary: toolName,
+                  argumentsJson: "{}",
+                  category: "mcp",
+                  hidden: true,
+                  startedAtMs: Date.parse(createdAt) || Date.now()
+                });
+              }
               continue;
             }
 
@@ -1504,9 +1709,11 @@ export class AntigravityAdapter {
               hidden: false,
               startedAtMs: Date.parse(createdAt) || Date.now()
             };
-            pendingTools.push(toolEntry);
+            if (predictedGenericIdx >= 0) {
+              pendingTools.set(predictedGenericIdx, toolEntry);
+            }
 
-            if (isIncrementalTail) {
+            if (isIncrementalTail && !cancelSuppressed) {
               const focus = `执行 ${toolName}: ${summary.slice(0, 48)}`;
               this.focusTextByConv.set(conversationId, focus);
               this.store.appendEvent(conversationId, turnId, {
@@ -1516,21 +1723,23 @@ export class AntigravityAdapter {
               });
             }
 
-            this.store.appendEvent(conversationId, turnId, {
-              type: "toolCall",
-              toolCall: {
-                callId,
-                toolName,
-                category,
-                summary,
-                argumentsJson: argsJson,
-                outputPreview: "",
-                status: isIncrementalTail ? "running" : "succeeded",
-                durationMs: 0,
-                stepIndex: predictedGenericIdx >= 0 ? predictedGenericIdx : undefined
-              }
-            });
-            emittedAny = true;
+            if (!cancelSuppressed || !isIncrementalTail) {
+              this.store.appendEvent(conversationId, turnId, {
+                type: "toolCall",
+                toolCall: {
+                  callId,
+                  toolName,
+                  category,
+                  summary,
+                  argumentsJson: argsJson,
+                  outputPreview: "",
+                  status: isIncrementalTail ? "running" : "succeeded",
+                  durationMs: 0,
+                  stepIndex: predictedGenericIdx >= 0 ? predictedGenericIdx : undefined
+                }
+              });
+              emittedAny = true;
+            }
           }
 
           lastStepIndex = Math.max(lastStepIndex, stepIdx);
@@ -1538,9 +1747,9 @@ export class AntigravityAdapter {
         }
 
         if (type === "GENERIC") {
-          let matched = pendingTools.shift();
-          // Cross-restart resilience: if Bridge restarted mid-turn between PLANNER_RESPONSE and GENERIC,
-          // recover the exact toolCall metadata from SQLite via deterministic `step_tool_${stepIdx}`!
+          // Exact O(1) lookup by step_index — never FIFO-shift so background RUNNING tasks NEVER shift/poison later tools!
+          let matched = stepIdx >= 0 ? pendingTools.get(stepIdx) : undefined;
+          // Cross-restart resilience: recover toolCall metadata from SQLite via deterministic `step_tool_${stepIdx}`
           if (!matched && stepIdx >= 0) {
             const recovered = this.store.findLatestToolCallById(conversationId, `step_tool_${stepIdx}`);
             if (recovered) {
@@ -1559,14 +1768,20 @@ export class AntigravityAdapter {
           if (matched && !matched.hidden) {
             const rawContent = String(obj.content || "");
             const parsedOut = parseGenericStepContent(rawContent, obj.exit_code);
+            const cancelSuppressed = this.isCancelSuppressionActive(conversationId);
+            const isBackgroundHandOff =
+              statusRaw === "RUNNING" &&
+              (rawContent.includes("running as a background task") || rawContent.includes("Tool is running in the background"));
             const mappedStatus: "running" | "succeeded" | "failed" | "rejected" =
+              cancelSuppressed && statusRaw === "RUNNING" ? "rejected" :
+              isBackgroundHandOff ? "succeeded" :
               statusRaw === "RUNNING" ? "running" :
               statusRaw === "CANCELED" || statusRaw === "CANCELLED" ? "rejected" :
               statusRaw === "ERROR" || (parsedOut.exitCode !== undefined && parsedOut.exitCode !== 0) ? "failed" :
               "succeeded";
 
-            if (mappedStatus === "running") {
-              pendingTools.unshift(matched);
+            if (mappedStatus !== "running" && stepIdx >= 0) {
+              pendingTools.delete(stepIdx);
             }
 
             this.store.appendEvent(conversationId, matched.turnId, {
@@ -1585,6 +1800,8 @@ export class AntigravityAdapter {
               }
             });
             emittedAny = true;
+          } else if (stepIdx >= 0 && statusRaw !== "RUNNING") {
+            pendingTools.delete(stepIdx);
           }
           lastStepIndex = Math.max(lastStepIndex, stepIdx);
           continue;
@@ -1723,6 +1940,7 @@ export class AntigravityAdapter {
                 focus: "桌面端已创建并开始执行..."
               });
             }
+            this.store.notifyWorkspaceChanged();
             return this.store.getConversation(createdId) || conv;
           }
         }
@@ -1848,8 +2066,48 @@ export class AntigravityAdapter {
     const conv = this.store.getConversation(params.conversationId);
     if (!conv) throw new Error("Conversation not found");
 
+    // Starting a new user message always clears any prior cancel suppression for this conversation
+    this.clearCancelRequest(params.conversationId);
+
     const model = params.model || conv.model || "Gemini 4 Neon";
     const effort = params.effort || conv.effort || "high";
+
+    // Upgrade empty 0-event placeholder conversations directly into native Desktop ConversationService sessions
+    // so they appear & stream live inside the exact target Desktop project folder!
+    if (
+      !this.demoMode &&
+      conv.latestSequence === 0 &&
+      !this.hasActiveDesktopRelay(params.conversationId) &&
+      this.getDesktopLsCredentials()
+    ) {
+      const refPrefix = (params.references || []).length > 0
+        ? `参考上下文：\n${(params.references || []).map((r) => `- ${r.displayLabel} (${r.value})`).join("\n")}\n\n`
+        : "";
+      const fullPrompt = `${refPrefix}${params.text}`;
+      const autoTitle = (conv.title === "新对话" || conv.title === "New Conversation")
+        ? params.text.replace(/\s+/g, " ").trim().slice(0, 34)
+        : conv.title;
+      const upgraded = await this.createDesktopSyncedConversation({
+        projectId: conv.projectId,
+        title: autoTitle,
+        model,
+        effort,
+        initialPrompt: fullPrompt
+      });
+      if (upgraded.source === "conversation_service" && upgraded.id !== conv.id) {
+        if (conv.source === "conversation_service") {
+          this.deleteDesktopConversationInLS(conv.id).catch(() => {});
+        }
+        this.store.deleteConversation(conv.id);
+        this.store.notifyWorkspaceChanged();
+        return {
+          accepted: true,
+          userMessageSequence: upgraded.latestSequence,
+          redirectedConversationId: upgraded.id
+        };
+      }
+    }
+
     const turnId = `turn_${crypto.randomBytes(6).toString("hex")}`;
 
     if (conv.title === "新对话" || conv.title === "New Conversation") {
@@ -2582,6 +2840,7 @@ export class AntigravityAdapter {
   }
 
   public cancelRun(conversationId: string): boolean {
+    // 1. Terminate any Bridge-managed ACP / CLI subprocesses and abort controllers
     const handle = this.activeAcpHandles.get(conversationId);
     if (handle) {
       try { handle.cancel(); } catch { /* ignore */ }
@@ -2597,6 +2856,45 @@ export class AntigravityAdapter {
       try { proc.kill("SIGTERM"); } catch { /* ignore */ }
       this.activeChildProcs.delete(conversationId);
     }
+    this.activeCliRelayConvs.delete(conversationId);
+
+    // 2. Clear any queued mobile prompts & relay commands so cancel never gets immediately re-triggered
+    this.pendingRelayQueues.delete(conversationId);
+    this.clearHookMobilePrompts(conversationId);
+
+    // 3. Reject any pending approvals or questions tied to this conversation
+    for (const [approvalId, pending] of Array.from(this.pendingApprovals.entries())) {
+      if (pending.conversationId === conversationId) {
+        this.pendingApprovals.delete(approvalId);
+        this.store.appendEvent(conversationId, pending.turnId, {
+          type: "approvalResolved",
+          approvalId,
+          decision: "APPROVAL_DECISION_DENY",
+          reason: "已中止"
+        });
+        pending.resolve("APPROVAL_DECISION_DENY", "cancelled");
+      }
+    }
+    for (const [questionId, pending] of Array.from(this.pendingQuestions.entries())) {
+      if (pending.conversationId === conversationId) {
+        this.pendingQuestions.delete(questionId);
+        this.store.appendEvent(conversationId, pending.turnId, {
+          type: "questionAnswered",
+          questionId,
+          selectedOptionIds: [],
+          customText: ""
+        });
+        pending.resolve([], "");
+      }
+    }
+
+    // 4. Persist official hook cancellation token (enforced at PreToolUse/PostInvocation/PreInvocation/Stop)
+    //    and enable cancel-suppression window so stale desktop polls cannot bounce UI back to RUNNING
+    this.writeCancelRequest(conversationId, "已从手机端 Agy Go 终止当前任务。");
+
+    // 5. Immediately settle all orphaned `running` tools so spinners stop at 0ms
+    this.settleRunningTools(conversationId, "rejected", "任务已中止");
+
     this.focusTextByConv.set(conversationId, "已中止");
     this.store.appendEvent(conversationId, `cancel_${Date.now()}`, {
       type: "runStateChanged",
@@ -2923,6 +3221,10 @@ function isInternalHiddenTool(toolName: string, args: Record<string, unknown>): 
     const targetTool = cleanArgString(args.ToolName || args.toolName);
     const targetServer = cleanArgString(args.ServerName || args.serverName);
     if (targetTool === "open_agy_go_relay" || targetServer === "agy-go_relay") return true;
+  }
+  if (toolName === "run_command" || toolName === "shell" || toolName === "bash") {
+    const cmd = cleanArgString(args.CommandLine || args.command || args.cmd);
+    if (cmd.includes("sync-ls-endpoint.sh")) return true;
   }
   return false;
 }

@@ -432,7 +432,7 @@ export class EventStore {
 
   public findLatestToolCallById(conversationId: string, callId: string): { turnId: string; toolCall: import("./types.ts").ToolCallPayload } | null {
     const rows = this.db
-      .prepare(`SELECT turn_id, payload_json FROM events WHERE conversation_id = ? ORDER BY sequence DESC LIMIT 80`)
+      .prepare(`SELECT turn_id, payload_json FROM events WHERE conversation_id = ? ORDER BY sequence DESC LIMIT 120`)
       .all(conversationId) as Array<{ turn_id: string; payload_json: string }>;
     for (const r of rows) {
       try {
@@ -445,6 +445,33 @@ export class EventStore {
       }
     }
     return null;
+  }
+
+  /**
+   * Returns every tool call in recent history whose latest emitted status is still `"running"`,
+   * so cancel / Stop / IDLE transitions can deterministically settle all orphaned spinners.
+   */
+  public findRunningToolCalls(conversationId: string): Array<{ turnId: string; toolCall: import("./types.ts").ToolCallPayload }> {
+    const rows = this.db
+      .prepare(`SELECT turn_id, payload_json FROM events WHERE conversation_id = ? ORDER BY sequence DESC LIMIT 250`)
+      .all(conversationId) as Array<{ turn_id: string; payload_json: string }>;
+    const seen = new Set<string>();
+    const running: Array<{ turnId: string; toolCall: import("./types.ts").ToolCallPayload }> = [];
+    for (const r of rows) {
+      try {
+        const p = JSON.parse(r.payload_json) as AgentEventPayload;
+        if (p.type !== "toolCall") continue;
+        const cid = p.toolCall.callId;
+        if (seen.has(cid)) continue;
+        seen.add(cid);
+        if (p.toolCall.status === "running") {
+          running.push({ turnId: r.turn_id, toolCall: p.toolCall });
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return running.reverse();
   }
 
   public getEventCount(conversationId: string): number {
