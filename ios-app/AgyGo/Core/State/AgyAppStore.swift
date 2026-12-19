@@ -369,8 +369,11 @@ public final class AgyAppStore {
 
     public func handleSceneDidBecomeActive() async {
         await transport.embeddedTailscale.handleSceneDidBecomeActive()
-        if let host = activeHost, !transport.status.isConnected {
+        guard let host = activeHost else { return }
+        if !transport.status.isConnected {
             await connect(to: host)
+        } else {
+            await refreshConversations()
         }
     }
 
@@ -426,11 +429,14 @@ public final class AgyAppStore {
         }
     }
 
-    public func pairWithQRString(_ raw: String) async throws {
-        guard let data = raw.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8) else {
-            throw AgyAPIError.decodingError("二维码内容为空")
+    public func pairWithQRString(_ raw: String, dismissSheet: Bool = true) async throws {
+        guard let qr = PairingDeepLinkParser.parse(raw) else {
+            throw AgyAPIError.decodingError("未识别到有效的配对二维码或链接")
         }
-        let qr = try JSONDecoder().decode(PairingQRPayload.self, from: data)
+        try await pair(with: qr, dismissSheet: dismissSheet)
+    }
+
+    public func pair(with qr: PairingQRPayload, dismissSheet: Bool = true) async throws {
         do {
             let profile = try await api.pair(
                 qr: qr,
@@ -440,7 +446,10 @@ public final class AgyAppStore {
             await saveAndConnectHost(profile)
         } catch {
             // If direct LAN pairing fails while away from home, automatically retry through embedded TailscaleKit
-            if let tsSession = transport.makeEmbeddedTailscaleSession(pinnedSpkiSha256: qr.spkiSha256, timeout: 8) {
+            if let tsSession = transport.makeEmbeddedTailscaleSession(
+                pinnedSpkiSha256: qr.spkiSha256.isEmpty ? nil : qr.spkiSha256,
+                timeout: 8
+            ) {
                 let profile = try await api.pair(
                     qr: qr,
                     clientId: "ios_\(UUID().uuidString.prefix(8))",
@@ -453,8 +462,73 @@ public final class AgyAppStore {
                 throw error
             }
         }
-        isShowingPairingSheet = false
+        if dismissSheet {
+            isShowingPairingSheet = false
+        }
         AgyHaptics.success()
+    }
+
+    public func pairWithCode(
+        host: String,
+        port: Int = 47831,
+        tlsEnabled: Bool = false,
+        code: String,
+        preferEmbeddedTailscale: Bool = false,
+        dismissSheet: Bool = true
+    ) async throws {
+        let cleanedCode = code.filter(\.isNumber)
+        guard cleanedCode.count == 6 else {
+            throw AgyAPIError.decodingError("请输入完整的 6 位数字配对码")
+        }
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty else {
+            throw AgyAPIError.decodingError("请先选择或填写你的 Mac 地址")
+        }
+        let qr = PairingQRPayload(
+            hostId: "",
+            hostName: "Mac",
+            lanHost: trimmedHost,
+            lanPort: port,
+            tlsEnabled: tlsEnabled,
+            spkiSha256: "",
+            pairingSecret: "",
+            pairingCode: cleanedCode,
+            tailscaleHostname: (trimmedHost.hasPrefix("100.") || trimmedHost.hasSuffix(".ts.net")) ? trimmedHost : nil
+        )
+        if preferEmbeddedTailscale, let tsSession = transport.makeEmbeddedTailscaleSession(timeout: 8) {
+            let profile = try await api.pair(
+                qr: qr,
+                clientId: "ios_\(UUID().uuidString.prefix(8))",
+                clientName: UIDevice.current.name,
+                overrideHost: trimmedHost,
+                sessionOverride: tsSession
+            )
+            await saveAndConnectHost(profile)
+            if dismissSheet {
+                isShowingPairingSheet = false
+            }
+            AgyHaptics.success()
+            return
+        }
+        try await pair(with: qr, dismissSheet: dismissSheet)
+    }
+
+    public func handlePairingDeepLink(_ url: URL) async {
+        guard let qr = PairingDeepLinkParser.parse(url: url) else {
+            bannerError = "配对链接无效或已过期"
+            isShowingPairingSheet = true
+            return
+        }
+        isConnecting = true
+        bannerError = nil
+        do {
+            try await pair(with: qr)
+        } catch {
+            bannerError = error.localizedDescription
+            isShowingPairingSheet = true
+            AgyHaptics.error()
+        }
+        isConnecting = false
     }
 
     public func switchConnectionMode(_ mode: ConnectionModePreference) async {

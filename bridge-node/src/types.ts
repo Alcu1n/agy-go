@@ -176,6 +176,9 @@ export interface PairingQRPayload {
   tlsEnabled: boolean;
   spkiSha256: string;
   pairingSecret: string;
+  pairingCode?: string;
+  expiresAtMs?: number;
+  deepLink?: string;
   tailscaleHostname?: string;
   relayUrl?: string;
   relayChannelId?: string;

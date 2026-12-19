@@ -18,8 +18,31 @@ export interface HostIdentity {
 
 export interface PairingTicket {
   secret: string;
+  code: string;
   expiresAtMs: number;
   consumed: boolean;
+}
+
+function isIPv4Address(value: string): boolean {
+  const parts = value.trim().split(".");
+  if (parts.length !== 4) return false;
+  return parts.every((p) => /^\d+$/.test(p) && Number(p) >= 0 && Number(p) <= 255);
+}
+
+export function resolveFriendlyHostName(): string {
+  if (process.platform === "darwin") {
+    try {
+      const name = execFileSync("scutil", ["--get", "ComputerName"], {
+        encoding: "utf8",
+        timeout: 1200,
+        stdio: ["ignore", "pipe", "ignore"]
+      }).trim();
+      if (name && !isIPv4Address(name)) return name;
+    } catch {
+      // fallback below
+    }
+  }
+  return os.hostname().replace(/\.local$/, "") || "Mac";
 }
 
 export class SecurityManager {
@@ -43,6 +66,17 @@ export class SecurityManager {
     if (fs.existsSync(this.identityPath)) {
       const parsed = JSON.parse(fs.readFileSync(this.identityPath, "utf8")) as HostIdentity;
       if (parsed.hostId && parsed.x25519PublicKeyBase64 && parsed.spkiSha256) {
+        if (!parsed.hostName || isIPv4Address(parsed.hostName)) {
+          const friendly = resolveFriendlyHostName();
+          if (friendly && friendly !== parsed.hostName) {
+            parsed.hostName = friendly;
+            try {
+              fs.writeFileSync(this.identityPath, JSON.stringify(parsed, null, 2), { mode: 0o600 });
+            } catch {
+              // ignore non-writable identity dir
+            }
+          }
+        }
         return parsed;
       }
     }
@@ -80,7 +114,7 @@ export class SecurityManager {
 
     const identity: HostIdentity = {
       hostId: `agy-${crypto.randomBytes(6).toString("hex")}`,
-      hostName: os.hostname().replace(/\.local$/, ""),
+      hostName: resolveFriendlyHostName(),
       x25519PublicKeyBase64: rawPub32.toString("base64"),
       x25519PrivateKeyPem: privPem,
       spkiSha256,
@@ -113,9 +147,11 @@ export class SecurityManager {
     );
   }
 
-  public createPairingTicket(ttlMs = 180_000): PairingTicket {
+  public createPairingTicket(ttlMs = 300_000): PairingTicket {
+    const code = String(crypto.randomInt(100000, 1000000));
     const ticket: PairingTicket = {
       secret: crypto.randomBytes(24).toString("base64url"),
+      code,
       expiresAtMs: Date.now() + ttlMs,
       consumed: false
     };
@@ -130,23 +166,31 @@ export class SecurityManager {
     return this.activeTicket;
   }
 
+  private safeEqual(expected: string, provided: string): boolean {
+    const a = Buffer.from(expected, "utf8");
+    const b = Buffer.from(provided, "utf8");
+    if (a.length === 0 || a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  }
+
   public pairDevice(params: {
-    pairingSecret: string;
+    pairingSecret?: string;
+    pairingCode?: string;
     clientId: string;
     clientName: string;
     publicKeyBase64: string;
     allowDevBypass?: boolean;
   }): PairedDevice {
     const ticket = this.activeTicket;
-    const validTicket =
-      ticket &&
-      !ticket.consumed &&
-      Date.now() <= ticket.expiresAtMs &&
-      crypto.timingSafeEqual(Buffer.from(ticket.secret), Buffer.from(params.pairingSecret || "x").subarray(0, ticket.secret.length)) &&
-      ticket.secret.length === (params.pairingSecret || "").length;
+    const normalizedSecret = (params.pairingSecret || "").trim();
+    const normalizedCode = (params.pairingCode || "").replace(/\s|-/g, "");
+    const notExpired = Boolean(ticket && !ticket.consumed && Date.now() <= ticket.expiresAtMs);
+    const validSecret = Boolean(notExpired && ticket && normalizedSecret && this.safeEqual(ticket.secret, normalizedSecret));
+    const validCode = Boolean(notExpired && ticket && normalizedCode && this.safeEqual(ticket.code, normalizedCode));
+    const validTicket = validSecret || validCode;
 
     if (!validTicket && !params.allowDevBypass) {
-      throw new Error("Invalid or expired pairing secret");
+      throw new Error("Invalid or expired pairing code");
     }
     if (ticket && validTicket) {
       ticket.consumed = true;

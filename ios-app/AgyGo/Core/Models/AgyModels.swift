@@ -75,10 +75,114 @@ public struct PairingQRPayload: Codable, Sendable {
     public let tlsEnabled: Bool
     public let spkiSha256: String
     public let pairingSecret: String
+    public let pairingCode: String?
+    public let expiresAtMs: Int64?
+    public let deepLink: String?
     public let tailscaleHostname: String?
     public let relayUrl: String?
     public let relayChannelId: String?
     public let hostX25519PubKey: String
+
+    public init(
+        v: Int = 1,
+        hostId: String,
+        hostName: String,
+        lanHost: String,
+        lanPort: Int,
+        tlsEnabled: Bool,
+        spkiSha256: String,
+        pairingSecret: String,
+        pairingCode: String? = nil,
+        expiresAtMs: Int64? = nil,
+        deepLink: String? = nil,
+        tailscaleHostname: String? = nil,
+        relayUrl: String? = nil,
+        relayChannelId: String? = nil,
+        hostX25519PubKey: String = ""
+    ) {
+        self.v = v
+        self.hostId = hostId
+        self.hostName = hostName
+        self.lanHost = lanHost
+        self.lanPort = lanPort
+        self.tlsEnabled = tlsEnabled
+        self.spkiSha256 = spkiSha256
+        self.pairingSecret = pairingSecret
+        self.pairingCode = pairingCode
+        self.expiresAtMs = expiresAtMs
+        self.deepLink = deepLink
+        self.tailscaleHostname = tailscaleHostname
+        self.relayUrl = relayUrl
+        self.relayChannelId = relayChannelId
+        self.hostX25519PubKey = hostX25519PubKey
+    }
+}
+
+public enum PairingDeepLinkParser {
+    /// Parses either a compact `agygo://pair?...` deep link or a legacy raw JSON pairing payload.
+    public static func parse(_ raw: String) -> PairingQRPayload? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if trimmed.lowercased().hasPrefix("agygo://pair"),
+           let url = URL(string: trimmed) {
+            return parse(url: url)
+        }
+
+        if let data = trimmed.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(PairingQRPayload.self, from: data) {
+            return decoded
+        }
+        return nil
+    }
+
+    public static func parse(url: URL) -> PairingQRPayload? {
+        guard url.scheme?.lowercased() == "agygo",
+              url.host?.lowercased() == "pair",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let items = components.queryItems else {
+            return nil
+        }
+
+        var map: [String: String] = [:]
+        for item in items {
+            if let value = item.value, !value.isEmpty {
+                map[item.name] = value
+            }
+        }
+
+        let lanHost = map["h"] ?? ""
+        let tsHost = map["t"]
+        let secret = map["s"] ?? ""
+        let code = map["c"]
+        guard (!lanHost.isEmpty || !(tsHost ?? "").isEmpty), (!secret.isEmpty || !(code ?? "").isEmpty) else {
+            return nil
+        }
+
+        return PairingQRPayload(
+            v: Int(map["v"] ?? "1") ?? 1,
+            hostId: map["id"] ?? "",
+            hostName: (map["n"] ?? "Mac").replacingOccurrences(of: "+", with: " "),
+            lanHost: lanHost,
+            lanPort: Int(map["p"] ?? "47831") ?? 47831,
+            tlsEnabled: map["tls"] == "1",
+            spkiSha256: map["pin"] ?? "",
+            pairingSecret: secret,
+            pairingCode: code,
+            deepLink: url.absoluteString,
+            tailscaleHostname: tsHost,
+            relayUrl: map["r"],
+            relayChannelId: map["rc"],
+            hostX25519PubKey: map["pk"] ?? ""
+        )
+    }
+
+    public static func looksLikePairingInput(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("agygo://pair?") { return true }
+        if trimmed.hasPrefix("{") && trimmed.contains("pairingSecret") { return true }
+        return false
+    }
 }
 
 public enum RunState: String, Codable, Sendable {

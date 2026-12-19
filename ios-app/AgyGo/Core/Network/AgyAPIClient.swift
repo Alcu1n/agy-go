@@ -85,12 +85,17 @@ public final class AgyAPIClient: Sendable {
         #endif
 
         let pubKey = AgyE2EECrypto.devicePublicKeyBase64()
-        let payload: [String: String] = [
-            "pairingSecret": qr.pairingSecret,
+        var payload: [String: String] = [
             "clientId": clientId,
             "clientName": clientName,
             "clientPublicKey": pubKey
         ]
+        if !qr.pairingSecret.isEmpty {
+            payload["pairingSecret"] = qr.pairingSecret
+        }
+        if let code = qr.pairingCode, !code.isEmpty {
+            payload["pairingCode"] = code
+        }
         let bodyData = try JSONSerialization.data(withJSONObject: payload)
         let session: URLSession
         if let sessionOverride {
@@ -101,7 +106,7 @@ public final class AgyAPIClient: Sendable {
             config.connectionProxyDictionary = [:]
             session = URLSession(
                 configuration: config,
-                delegate: AgyPinnedSessionDelegate(pinnedSpkiSha256: qr.spkiSha256),
+                delegate: AgyPinnedSessionDelegate(pinnedSpkiSha256: qr.spkiSha256.isEmpty ? nil : qr.spkiSha256),
                 delegateQueue: nil
             )
         }
@@ -115,7 +120,11 @@ public final class AgyAPIClient: Sendable {
                 req.httpBody = bodyData
                 let (data, resp) = try await session.data(for: req)
                 guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                    let msg = String(data: data, encoding: .utf8) ?? "Pair failed"
+                    if let errObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let friendly = errObj["error"] as? String, !friendly.isEmpty {
+                        throw AgyAPIError.serverError(friendly)
+                    }
+                    let msg = String(data: data, encoding: .utf8) ?? "配对失败"
                     throw AgyAPIError.serverError(msg)
                 }
                 let paired = try decoder.decode(PairResponseModel.self, from: data)

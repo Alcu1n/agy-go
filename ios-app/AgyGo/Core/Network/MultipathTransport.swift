@@ -8,10 +8,16 @@ public struct DiscoveredBonjourHost: Identifiable, Hashable, Sendable {
     public let serviceName: String
     public let domain: String
     public let hostId: String?
+    public let friendlyName: String?
     public let lanIp: String?
     public let httpPort: Int?
     public let tlsEnabled: Bool
     public let spkiPrefix: String?
+
+    public var displayName: String {
+        if let friendlyName, !friendlyName.isEmpty { return friendlyName }
+        return serviceName
+    }
 
     public var connectableHost: String {
         if let lanIp, !lanIp.isEmpty { return lanIp }
@@ -142,12 +148,14 @@ public final class MultipathTransport {
             for result in results {
                 if case let .service(name, _, domain, _) = result.endpoint {
                     var hostId: String?
+                    var friendlyName: String?
                     var lanIp: String?
                     var httpPort: Int?
                     var tlsEnabled = false
                     var spkiPrefix: String?
                     if case let .bonjour(txt) = result.metadata {
                         hostId = txt["hostId"]
+                        friendlyName = txt["name"]
                         lanIp = txt["lanIp"]
                         if let p = txt["httpPort"] { httpPort = Int(p) }
                         tlsEnabled = txt["tls"] == "1"
@@ -157,6 +165,7 @@ public final class MultipathTransport {
                         serviceName: name,
                         domain: domain,
                         hostId: hostId,
+                        friendlyName: friendlyName,
                         lanIp: lanIp,
                         httpPort: httpPort,
                         tlsEnabled: tlsEnabled,

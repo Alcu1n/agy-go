@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { AgyBridgeServer } from "../src/server.ts";
+import { resolveAcpModelId } from "../src/antigravity-adapter.ts";
 import { classifyRisk } from "../src/security.ts";
 
 describe("Agy-Go Bridge Daemon E2E", () => {
@@ -65,6 +66,45 @@ describe("Agy-Go Bridge Daemon E2E", () => {
     const decrypted = server.security.decryptE2EE(clientRawPubBase64, box).toString("utf8");
     assert.equal(decrypted, "secret-diff-payload");
     assert.ok(clientPrivKey);
+
+    // Verify 6-digit PIN pairing, deep link, admin loopback status & rotate/revoke
+    assert.ok(qr.pairingCode && /^\d{6}$/.test(qr.pairingCode));
+    assert.ok(qr.deepLink && qr.deepLink.startsWith("agygo://pair?"));
+    const adminRes = await fetch(`${baseUrl}/v1/admin/status`);
+    assert.equal(adminRes.status, 200);
+    const adminJson = (await adminRes.json()) as { ok: boolean; pairingCode: string; pairedDevices: Array<{ clientId: string }> };
+    assert.equal(adminJson.ok, true);
+    assert.ok(adminJson.pairedDevices.some((d) => d.clientId === "ios_test_device"));
+
+    const rotateRes = await fetch(`${baseUrl}/v1/admin/rotate-pairing`, { method: "POST" });
+    assert.equal(rotateRes.status, 200);
+    const rotated = (await rotateRes.json()) as { pairingCode: string };
+    assert.match(rotated.pairingCode, /^\d{6}$/);
+
+    // Invalid PIN returns 401 cleanly
+    const badPinRes = await fetch(`${baseUrl}/v1/pair`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pairingCode: "000000", clientId: "bad_client", clientName: "Bad", clientPublicKey: clientRawPubBase64 })
+    });
+    assert.equal(badPinRes.status, 401);
+
+    // Valid 6-digit PIN pairs and can be revoked
+    const pinPairRes = await fetch(`${baseUrl}/v1/pair`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pairingCode: rotated.pairingCode, clientId: "ios_pin_device", clientName: "iPhone PIN", clientPublicKey: clientRawPubBase64 })
+    });
+    assert.equal(pinPairRes.status, 200);
+    const revokeRes = await fetch(`${baseUrl}/v1/admin/devices/revoke`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clientId: "ios_pin_device" })
+    });
+    assert.equal(revokeRes.status, 200);
+    const afterRevoke = (await revokeRes.json()) as { revoked: boolean; pairedDevices: Array<{ clientId: string }> };
+    assert.equal(afterRevoke.revoked, true);
+    assert.ok(!afterRevoke.pairedDevices.some((d) => d.clientId === "ios_pin_device"));
   });
 
   it("handles idempotent prompt, event cursor replay, approval gating, diff and PTY", async () => {
@@ -153,5 +193,16 @@ describe("Agy-Go Bridge Daemon E2E", () => {
     const chunks = server.pty.getBuffer(term.id, 0);
     const combined = chunks.map((c) => c.text).join("");
     assert.ok(combined.includes("AGY_PTY_OK"), `Expected PTY echo output, got: ${combined}`);
+
+    // Verify ACP model ID resolution maps UI model/effort cleanly to native ACP model IDs
+    const available = [
+      { modelId: "gemini-4-neon-xhigh" },
+      { modelId: "gemini-4-neon-high" },
+      { modelId: "gemini-4-carbon-high" },
+      { modelId: "claude-opus-5-5-high" }
+    ];
+    assert.equal(resolveAcpModelId("Gemini 4 Neon", "xhigh", available), "gemini-4-neon-xhigh");
+    assert.equal(resolveAcpModelId("Gemini 4 Carbon", "xhigh", available), "gemini-4-carbon-high");
+    assert.equal(resolveAcpModelId("Claude Opus 4.5", "high", available), "claude-opus-5-5-high");
   });
 });

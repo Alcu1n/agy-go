@@ -22,6 +22,20 @@ final class AgyGoTests: XCTestCase {
         XCTAssertEqual(decrypted, message)
     }
 
+    func testPairingDeepLinkParser() {
+        let urlString = "agygo://pair?v=1&id=agy-abc123&n=alcuin%E7%9A%84Mac+Mini&h=192.168.1.202&p=47831&tls=0&s=secretXYZ&c=232327&t=100.113.179.118&pin=pinHash%3D"
+        let parsed = PairingDeepLinkParser.parse(urlString)
+        XCTAssertNotNil(parsed)
+        XCTAssertEqual(parsed?.hostId, "agy-abc123")
+        XCTAssertEqual(parsed?.hostName, "alcuin的Mac Mini")
+        XCTAssertEqual(parsed?.lanHost, "192.168.1.202")
+        XCTAssertEqual(parsed?.lanPort, 47831)
+        XCTAssertEqual(parsed?.pairingSecret, "secretXYZ")
+        XCTAssertEqual(parsed?.pairingCode, "232327")
+        XCTAssertEqual(parsed?.tailscaleHostname, "100.113.179.118")
+        XCTAssertEqual(parsed?.spkiSha256, "pinHash=")
+    }
+
     func testLocalEventStoreCursorAndOutbox() async {
         let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("agy_test_\(UUID().uuidString).sqlite")
         defer { try? FileManager.default.removeItem(at: tmpURL) }

@@ -62,6 +62,8 @@ struct AgyGoApp: App {
             store.isShowingAuxSheet = true
         } else if url.host == "settings" {
             store.isShowingSettingsSheet = true
+        } else if url.host == "pair" {
+            Task { await store.handlePairingDeepLink(url) }
         } else if url.host == "pairing" {
             store.isShowingPairingSheet = true
         }

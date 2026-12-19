@@ -140,20 +140,38 @@ export class WorkspaceEngine {
       }
 
       const seenProjects = new Map<string, { rootPath: string; name: string; lastActiveMs: number }>();
+      const rootPathToRealProjectId = new Map<string, string>();
       const parsedRows: DesktopConversationSummaryRow[] = [];
 
+      // Pass 1: discover real desktop project folders keyed by workspace rootPath
       for (const r of rows) {
         const rawProjectId = String(r.project_id || "").trim();
-        if (!rawProjectId || rawProjectId === "default-cli-project") continue;
+        if (!rawProjectId || rawProjectId === "default-cli-project" || rawProjectId === "outside-of-project") continue;
+        const workspacePath = extractFirstWorkspacePath(String(r.workspace_uris || ""));
+        if (workspacePath && !rootPathToRealProjectId.has(workspacePath)) {
+          rootPathToRealProjectId.set(workspacePath, rawProjectId);
+        }
+      }
 
+      // Pass 2: collect conversations, mapping ACP/CLI sessions sharing a known desktop workspace into that project
+      for (const r of rows) {
+        const rawProjectId = String(r.project_id || "").trim();
         const workspacePath = extractFirstWorkspacePath(String(r.workspace_uris || ""));
         const modMs = parseSqliteTimestamp(String(r.last_modified_time || ""));
-        const isOutside = rawProjectId === "outside-of-project" || !workspacePath;
 
-        const projId = isOutside ? "outside-of-project" : rawProjectId;
+        let resolvedProjectId = rawProjectId;
+        if (!resolvedProjectId || resolvedProjectId === "default-cli-project") {
+          const matchedRealId = workspacePath ? rootPathToRealProjectId.get(workspacePath) : undefined;
+          if (!matchedRealId) continue;
+          resolvedProjectId = matchedRealId;
+        }
+
+        const isOutside = resolvedProjectId === "outside-of-project" || !workspacePath;
+
+        const projId = isOutside ? "outside-of-project" : resolvedProjectId;
         const projName = isOutside
           ? "Scratchpad · 自由对话"
-          : (projectNameLookup.get(path.basename(workspacePath)) || path.basename(workspacePath) || rawProjectId.slice(0, 8));
+          : (projectNameLookup.get(path.basename(workspacePath)) || path.basename(workspacePath) || resolvedProjectId.slice(0, 8));
 
         const prev = seenProjects.get(projId);
         if (!prev || modMs > prev.lastActiveMs) {

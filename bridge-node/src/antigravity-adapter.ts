@@ -34,31 +34,38 @@ export interface AntigravityAdapterOptions {
 }
 
 /**
- * Dual-Mode Antigravity Runtime Adapter:
- * 1. Desktop Sync (Primary): Syncs real desktop Projects & Conversations from `ConversationService`
- *    + `conversation_summaries.db`, parses real `transcript.jsonl` (`USER_INPUT` / `PLANNER_RESPONSE`),
- *    and creates new conversations directly in the running desktop Antigravity Language Server so
- *    they appear live in the desktop sidebar.
- * 2. Real-Time Streaming Engine (`agy -p --output-format stream-json --model "<ValidModel>"`):
- *    Provides token-by-token streaming (`text_delta`, `thinking_delta`, tool steps) with valid model
- *    resolution and multi-turn `--conversation` resumption — eliminating "plan model not specified".
+ * Unified Native Antigravity Runtime Adapter:
+ * 1. Seamless In-Place Execution (`agy acp --app-data-dir antigravity --stdio`):
+ *    Resumes ANY existing desktop or mobile conversation UUID directly in-place via ACP
+ *    `session/resume` + `session/set_model` + `session/prompt` + `session/close` — ZERO duplicate
+ *    or forked desktop conversations, full KV-cache reuse, native token-by-token streaming,
+ *    multimodal image support, and live `session/request_permission` mobile approvals.
+ * 2. Sub-Second Desktop -> Mobile Sync:
+ *    Syncs all desktop projects/conversations from `conversation_summaries.db` (plus optional
+ *    `ConversationService` overlay), and live-watches open SSE conversations' `transcript.jsonl`
+ *    at 450ms intervals so typing on Desktop Antigravity streams into iPhone near-instantly.
  */
 export class AntigravityAdapter {
   private readonly store: EventStore;
   private readonly workspace: WorkspaceEngine;
   private readonly demoMode: boolean;
   private readonly appDataDir: string;
+  private readonly appDataDirName: string;
   private readonly onPushEvent?: AntigravityAdapterOptions["onPushEvent"];
 
   private readonly pendingApprovals: Map<string, PendingApproval> = new Map();
   private readonly pendingQuestions: Map<string, PendingQuestion> = new Map();
   private readonly activeAbortControllers: Map<string, AbortController> = new Map();
   private readonly activeChildProcs: Map<string, ChildProcess> = new Map();
+  private readonly activeAcpHandles: Map<string, { sessionId: string; cancel: () => void }> = new Map();
   private readonly cliSessionMap: Map<string, string> = new Map();
   private readonly mirroredStepIndices: Map<string, number> = new Map();
   private readonly transcriptFileCursors: Map<string, { size: number; mtimeMs: number; offset: number; remainder: string }> = new Map();
   private readonly lastUserTurnIdByConv: Map<string, string> = new Map();
   private readonly activeDesktopPollers: Map<string, NodeJS.Timeout> = new Map();
+  private readonly liveStreamRefCount: Map<string, number> = new Map();
+  private readonly liveStreamTimers: Map<string, NodeJS.Timeout> = new Map();
+  private readonly recentMobilePrompts: Map<string, Array<{ text: string; atMs: number }>> = new Map();
   private readonly activeCliRelayConvs: Set<string> = new Set();
   private mirrorTimer: NodeJS.Timeout | null = null;
 
@@ -67,6 +74,7 @@ export class AntigravityAdapter {
     this.workspace = workspace;
     this.demoMode = Boolean(opts.demoMode);
     this.appDataDir = opts.appDataDir || process.env.ANTIGRAVITY_APP_DATA_DIR || path.join(os.homedir(), ".gemini", "antigravity");
+    this.appDataDirName = path.basename(this.appDataDir) || "antigravity";
     this.onPushEvent = opts.onPushEvent;
   }
 
@@ -74,17 +82,54 @@ export class AntigravityAdapter {
     return Boolean(process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN);
   }
 
+  public registerLiveStream(conversationId: string): void {
+    const nextCount = (this.liveStreamRefCount.get(conversationId) || 0) + 1;
+    this.liveStreamRefCount.set(conversationId, nextCount);
+    if (!this.liveStreamTimers.has(conversationId)) {
+      const timer = setInterval(() => {
+        if (this.activeCliRelayConvs.has(conversationId)) return;
+        this.syncTranscriptForConversation(conversationId);
+      }, 450);
+      this.liveStreamTimers.set(conversationId, timer);
+    }
+  }
+
+  public unregisterLiveStream(conversationId: string): void {
+    const nextCount = (this.liveStreamRefCount.get(conversationId) || 0) - 1;
+    if (nextCount <= 0) {
+      this.liveStreamRefCount.delete(conversationId);
+      const timer = this.liveStreamTimers.get(conversationId);
+      if (timer) {
+        clearInterval(timer);
+        this.liveStreamTimers.delete(conversationId);
+      }
+    } else {
+      this.liveStreamRefCount.set(conversationId, nextCount);
+    }
+  }
+
   public startDesktopMirror(): void {
     this.syncDesktopState().catch(() => {});
     this.mirrorTimer = setInterval(() => {
       this.syncDesktopState().catch(() => {});
-    }, 2500);
+    }, 1500);
   }
 
   public stop(): void {
     if (this.mirrorTimer) clearInterval(this.mirrorTimer);
     for (const timer of this.activeDesktopPollers.values()) clearInterval(timer);
     this.activeDesktopPollers.clear();
+    for (const timer of this.liveStreamTimers.values()) clearInterval(timer);
+    this.liveStreamTimers.clear();
+    this.liveStreamRefCount.clear();
+    for (const handle of this.activeAcpHandles.values()) {
+      try {
+        handle.cancel();
+      } catch {
+        // ignore
+      }
+    }
+    this.activeAcpHandles.clear();
     for (const abort of this.activeAbortControllers.values()) abort.abort();
     this.activeAbortControllers.clear();
     for (const proc of this.activeChildProcs.values()) {
@@ -104,11 +149,17 @@ export class AntigravityAdapter {
     const dbRows = this.workspace.syncDesktopProjectsFromDb();
     for (const row of dbRows) {
       const existing = this.store.getConversation(row.conversationId);
+      const isLocallyStreaming = this.activeCliRelayConvs.has(row.conversationId);
       const upperStatus = row.status.toUpperCase();
-      const runState: RunState =
+      const dbRunState: RunState =
         (upperStatus.endsWith("_RUNNING") || upperStatus === "RUNNING")
           ? "RUN_STATE_RUNNING"
-          : (existing?.runState || "RUN_STATE_IDLE");
+          : (upperStatus.endsWith("_CANCELLING") || upperStatus === "CANCELLING")
+            ? "RUN_STATE_CANCELLING"
+            : "RUN_STATE_IDLE";
+      const runState: RunState = isLocallyStreaming ? (existing?.runState || "RUN_STATE_RUNNING") : dbRunState;
+      const prevState = existing?.runState;
+
       const conv: Conversation = {
         id: row.conversationId,
         projectId: row.projectId,
@@ -128,6 +179,16 @@ export class AntigravityAdapter {
         source: "desktop_mirror"
       };
       this.store.upsertConversation(conv);
+
+      if (!isLocallyStreaming && prevState && prevState !== runState &&
+          (this.mirroredStepIndices.has(row.conversationId) || this.liveStreamRefCount.has(row.conversationId))) {
+        this.syncTranscriptForConversation(row.conversationId);
+        this.store.appendEvent(row.conversationId, `desktop_state_${Date.now()}`, {
+          type: "runStateChanged",
+          state: runState,
+          focus: runState === "RUN_STATE_RUNNING" ? "桌面端正在执行..." : "就绪"
+        });
+      }
     }
 
     // 2. Overlay live state (title/pinned/starred/runState) from running Language Server ConversationService
@@ -211,6 +272,8 @@ export class AntigravityAdapter {
    * (`USER_INPUT`, `PLANNER_RESPONSE` with `thinking`/`tool_calls`/`content`, `ERROR_MESSAGE`).
    */
   public syncTranscriptForConversation(conversationId: string): void {
+    // Never read transcript.jsonl while an active in-place ACP turn is streaming directly into EventStore
+    if (this.activeCliRelayConvs.has(conversationId)) return;
     const transcriptPath = path.join(this.appDataDir, "brain", conversationId, ".system_generated", "logs", "transcript.jsonl");
     let stat: fs.Stats;
     try {
@@ -297,7 +360,7 @@ export class AntigravityAdapter {
             this.lastUserTurnIdByConv.set(conversationId, currentTurnId);
           }
           if (stepIdx <= lastStepIndex) continue;
-          if (cleanText) {
+          if (cleanText && !this.consumeRecentMobilePrompt(conversationId, cleanText)) {
             this.store.appendEvent(conversationId, stepTurnId, {
               type: "userMessage",
               clientMsgId: `desktop_step_${conversationId}_${stepIdx}`,
@@ -373,8 +436,8 @@ export class AntigravityAdapter {
   }
 
   /**
-   * Creates a conversation directly in Desktop Antigravity 2.0 via official ConversationService
-   * whenever the desktop Language Server is online, guaranteeing instant desktop sidebar sync.
+   * Creates a real Antigravity conversation inside `~/.gemini/antigravity` so Desktop & Mobile
+   * always share one single UUID (via ConversationService if available, else ACP `session/new`).
    */
   public async createDesktopSyncedConversation(params: {
     projectId: string;
@@ -386,6 +449,8 @@ export class AntigravityAdapter {
     const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
     const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
     const now = Date.now();
+    const project = this.store.getProject(params.projectId);
+    const cwd = project?.rootPath && fs.existsSync(project.rootPath) ? project.rootPath : process.cwd();
 
     if (!this.demoMode && lsAddr && csrf) {
       try {
@@ -395,9 +460,6 @@ export class AntigravityAdapter {
         };
         if (params.projectId && params.projectId !== "outside-of-project" && !params.projectId.startsWith("proj_")) {
           body.projectId = params.projectId;
-        }
-        if (params.initialPrompt && params.initialPrompt.trim().length > 0) {
-          body.prompt = [{ text: params.initialPrompt.trim() }];
         }
 
         const res = await fetch(`http://${lsAddr}/product.v1.ConversationService/CreateConversation`, {
@@ -427,7 +489,7 @@ export class AntigravityAdapter {
               projectId: data.conversation.metadata?.projectId || params.projectId || "outside-of-project",
               title: data.conversation.annotations?.title || params.title || "新对话",
               summary: params.initialPrompt?.slice(0, 80) || "",
-              runState: mapLsRunState(data.conversation.state?.runState),
+              runState: "RUN_STATE_IDLE",
               model: params.model,
               effort: params.effort,
               pinned: false,
@@ -442,13 +504,55 @@ export class AntigravityAdapter {
             };
             this.store.upsertConversation(conv);
             if (params.initialPrompt && params.initialPrompt.trim().length > 0) {
-              this.watchDesktopConversationRun(createdId);
+              await this.sendPrompt({
+                conversationId: createdId,
+                clientMsgId: `init_${crypto.randomBytes(6).toString("hex")}`,
+                text: params.initialPrompt.trim(),
+                model: params.model,
+                effort: params.effort
+              });
             }
-            return conv;
+            return this.store.getConversation(createdId) || conv;
           }
         }
       } catch {
-        // Fallback to local/CLI conversation creation below
+        // Fallback to ACP session/new below
+      }
+    }
+
+    // Standalone / LaunchAgent mode: mint a real Antigravity UUID directly inside `~/.gemini/antigravity`
+    if (!this.demoMode) {
+      const acpSessionId = await this.mintAcpDesktopSession(cwd).catch(() => null);
+      if (acpSessionId) {
+        const conv: Conversation = {
+          id: acpSessionId,
+          projectId: params.projectId,
+          title: params.title || "新对话",
+          summary: params.initialPrompt?.slice(0, 80) || "",
+          runState: "RUN_STATE_IDLE",
+          model: params.model,
+          effort: params.effort,
+          pinned: false,
+          starred: false,
+          archived: false,
+          tags: ["mobile"],
+          groupId: "",
+          latestSequence: 0,
+          createdAtMs: now,
+          updatedAtMs: now,
+          source: "acp"
+        };
+        this.store.upsertConversation(conv);
+        if (params.initialPrompt && params.initialPrompt.trim().length > 0) {
+          await this.sendPrompt({
+            conversationId: acpSessionId,
+            clientMsgId: `init_${crypto.randomBytes(6).toString("hex")}`,
+            text: params.initialPrompt.trim(),
+            model: params.model,
+            effort: params.effort
+          });
+        }
+        return this.store.getConversation(acpSessionId) || conv;
       }
     }
 
@@ -495,8 +599,6 @@ export class AntigravityAdapter {
     const model = params.model || conv.model || "Gemini 4 Neon";
     const effort = params.effort || conv.effort || "high";
     const turnId = `turn_${crypto.randomBytes(6).toString("hex")}`;
-    const existingEvents = this.store.getEventsAfter(params.conversationId, 0, 5);
-    const isFirstTurnOfEmptyConv = existingEvents.length === 0;
 
     // Auto-title empty "新对话" based on first user prompt
     if (conv.title === "新对话" || conv.title === "New Conversation") {
@@ -506,6 +608,8 @@ export class AntigravityAdapter {
     } else if (params.model || params.effort) {
       this.store.updateConversationFields(params.conversationId, { model, effort });
     }
+
+    this.recordRecentMobilePrompt(params.conversationId, params.text);
 
     const userEvt = this.store.appendEvent(
       params.conversationId,
@@ -532,538 +636,527 @@ export class AntigravityAdapter {
       this.runSimulatedTurn(params.conversationId, turnId, params.text, params.references || [], abort.signal).catch((err) => {
         this.emitError(params.conversationId, turnId, String(err));
       });
-    } else if (this.hasDesktopLS()) {
-      // Always execute via Desktop Antigravity 2.0 ConversationService when desktop LS is live so BOTH
-      // brand-new conversations AND mobile handoffs from completed desktop sessions sync live to Desktop UI!
-      const isPlaceholderReplace = isFirstTurnOfEmptyConv && conv.source === "conversation_service";
-      this.runViaDesktopConversationService(
+    } else {
+      // Execute directly IN-PLACE inside the shared Antigravity desktop conversation UUID via ACP.
+      // Never forks or spawns a duplicate desktop conversation!
+      this.runViaDesktopAcp(
         conv,
         turnId,
         params.text,
         model,
+        effort,
         params.references || [],
-        isPlaceholderReplace,
+        params.attachments || [],
         abort.signal
       ).catch((err) => {
-        // Seamless fallback to `agy -p --output-format stream-json` if desktop LS rejects
-        this.runViaAgyStreamJson(conv, turnId, params.text, model, effort, params.references || [], abort.signal).catch((err2) => {
-          this.emitError(params.conversationId, turnId, `${err}; fallback: ${err2}`);
-        });
-      });
-    } else {
-      // Standalone CLI fallback when desktop Antigravity App is not running
-      this.runViaAgyStreamJson(conv, turnId, params.text, model, effort, params.references || [], abort.signal).catch((err) => {
-        this.emitError(params.conversationId, turnId, String(err));
+        if (!abort.signal.aborted) {
+          this.emitError(params.conversationId, turnId, err instanceof Error ? err.message : String(err));
+        }
       });
     }
 
     return { accepted: true, userMessageSequence: userEvt.sequence };
   }
 
-  private async runViaDesktopConversationService(
-    conv: Conversation,
-    turnId: string,
-    text: string,
-    model: string,
-    references: ContextReference[],
-    replaceEmptyPlaceholder: boolean,
-    signal: AbortSignal
-  ): Promise<void> {
-    const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS!;
-    const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN!;
+  private async mintAcpDesktopSession(cwd: string): Promise<string | null> {
+    return await new Promise<string | null>((resolve) => {
+      const proc = spawn("agy", ["acp", "--app-data-dir", this.appDataDirName, "--stdio"], {
+        cwd,
+        env: { ...process.env },
+        stdio: ["pipe", "pipe", "pipe"]
+      });
+      let buf = "";
+      let resolved = false;
+      let createdId: string | null = null;
+      const done = (val: string | null) => {
+        if (resolved) return;
+        resolved = true;
+        clearTimeout(timer);
+        try { proc.kill("SIGTERM"); } catch { /* ignore */ }
+        resolve(val);
+      };
+      const timer = setTimeout(() => done(createdId), 12_000);
+      const send = (obj: Record<string, unknown>) => {
+        try { proc.stdin?.write(JSON.stringify(obj) + "\n"); } catch { /* ignore */ }
+      };
 
-    const refPrefix = references.length > 0
-      ? `参考上下文：\n${references.map((r) => `- ${r.displayLabel} (${r.value})`).join("\n")}\n\n`
-      : "";
-
-    let promptBody = `${refPrefix}${text}`;
-    let desktopTitle = conv.title === "新对话" ? text.slice(0, 34) : conv.title;
-    const tags = ["mobile"];
-
-    if (replaceEmptyPlaceholder) {
-      // Replace the empty placeholder conversation created earlier with an active executing desktop conversation
-      await fetch(`http://${lsAddr}/product.v1.ConversationService/DeleteConversation`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Connect-Protocol-Version": "1",
-          "x-antigravity-csrf-token": csrf
-        },
-        body: JSON.stringify({ conversationId: conv.id })
-      }).catch(() => {});
-    } else {
-      // Mobile Handoff from an existing desktop conversation: preserve the original desktop conversation intact
-      // and launch a live-synced continuation inside the SAME desktop project with full recent history context!
-      const historyContext = this.buildRecentHistoryFallbackContext(conv.id);
-      const cleanBaseTitle = conv.title.replace(/^↳\s*/, "").trim();
-      desktopTitle = `↳ ${cleanBaseTitle.slice(0, 32)}`;
-      tags.push("mobile-handoff");
-      if (historyContext) {
-        promptBody =
-          `[移动端接力自桌面会话 ${conv.id}（${cleanBaseTitle}）]\n` +
-          `以下是此前已完成的对话关键上下文，请无缝承接并直接完成用户的新指令：\n\n` +
-          `${historyContext}\n\n---\n用户最新指令：\n${refPrefix}${text}`;
-      }
-    }
-
-    const reqBody: Record<string, unknown> = {
-      title: desktopTitle,
-      model: mapModelToConversationServiceTier(model),
-      tags,
-      prompt: [{ text: promptBody }]
-    };
-    if (conv.projectId && conv.projectId !== "outside-of-project" && !conv.projectId.startsWith("proj_")) {
-      reqBody.projectId = conv.projectId;
-    }
-
-    const res = await fetch(`http://${lsAddr}/product.v1.ConversationService/CreateConversation`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Connect-Protocol-Version": "1",
-        "x-antigravity-csrf-token": csrf
-      },
-      body: JSON.stringify(reqBody),
-      signal: AbortSignal.timeout(8000)
-    });
-
-    if (!res.ok) {
-      throw new Error(`ConversationService HTTP ${res.status}: ${await res.text()}`);
-    }
-
-    const data = (await res.json()) as { conversation?: { id: string } };
-    const desktopConvId = data.conversation?.id;
-    if (!desktopConvId) throw new Error("Missing desktop conversation id");
-    this.cliSessionMap.set(conv.id, desktopConvId);
-
-    this.store.appendEvent(conv.id, turnId, {
-      type: "runStateChanged",
-      state: "RUN_STATE_RUNNING",
-      focus: replaceEmptyPlaceholder ? "已在桌面端同步执行..." : "已在桌面端发起实时接力..."
-    });
-
-    let lastStep = 0; // skip step 0 user_input already echoed
-    let idleTicks = 0;
-    const poller = setInterval(async () => {
-      if (signal.aborted) {
-        clearInterval(poller);
-        this.activeDesktopPollers.delete(conv.id);
-        return;
-      }
-      try {
-        const transcriptPath = path.join(this.appDataDir, "brain", desktopConvId, ".system_generated", "logs", "transcript.jsonl");
-        if (fs.existsSync(transcriptPath)) {
-          const lines = fs.readFileSync(transcriptPath, "utf8").split("\n");
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed.startsWith("{")) continue;
-            let obj: Record<string, unknown>;
-            try {
-              obj = JSON.parse(trimmed) as Record<string, unknown>;
-            } catch {
-              continue;
+      proc.stdout?.on("data", (chunk: Buffer) => {
+        buf += chunk.toString("utf8");
+        const lines = buf.split("\n");
+        buf = lines.pop() || "";
+        for (const line of lines) {
+          const t = line.trim();
+          if (!t.startsWith("{")) continue;
+          let msg: Record<string, unknown>;
+          try { msg = JSON.parse(t) as Record<string, unknown>; } catch { continue; }
+          if (msg.id === 1) {
+            send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd, mcpServers: [] } });
+          } else if (msg.id === 2) {
+            const res = (msg.result || {}) as Record<string, unknown>;
+            createdId = typeof res.sessionId === "string" && res.sessionId ? res.sessionId : null;
+            if (createdId) {
+              send({ jsonrpc: "2.0", id: 3, method: "session/close", params: { sessionId: createdId } });
+            } else {
+              done(null);
             }
-            const stepIdx = typeof obj.step_index === "number" ? obj.step_index : -1;
-            if (stepIdx <= lastStep) continue;
-            const type = String(obj.type || "");
-            if (type === "PLANNER_RESPONSE") {
-              const thinking = String(obj.thinking || "").trim();
-              const content = String(obj.content || "").trim();
-              const toolCalls = Array.isArray(obj.tool_calls) ? (obj.tool_calls as Array<{ name?: string; args?: Record<string, unknown> }>) : [];
-              if (thinking) {
-                this.store.appendEvent(conv.id, turnId, {
-                  type: "thinkingDelta",
-                  delta: thinking + "\n",
-                  completed: Boolean(content)
-                });
-              }
-              for (let ti = 0; ti < toolCalls.length; ti++) {
-                const tc = toolCalls[ti];
-                const tName = String(tc.name || "tool");
-                const summary = summarizeToolArgs(tName, tc.args || {});
-                this.store.appendEvent(conv.id, turnId, {
-                  type: "runStateChanged",
-                  state: "RUN_STATE_RUNNING",
-                  focus: `桌面端执行 ${tName}: ${summary.slice(0, 42)}`
-                });
-                this.store.appendEvent(conv.id, turnId, {
-                  type: "toolCall",
-                  toolCall: {
-                    callId: `desk_${stepIdx}_${ti}`,
-                    toolName: tName,
-                    category: inferToolCategory(tName),
-                    summary,
-                    argumentsJson: JSON.stringify(tc.args || {}).slice(0, 600),
-                    outputPreview: "",
-                    status: "succeeded",
-                    durationMs: 0
-                  }
-                });
-              }
-              if (content) {
-                this.store.appendEvent(conv.id, turnId, {
-                  type: "textDelta",
-                  delta: content,
-                  completed: true
-                });
-              }
-            }
-            lastStep = stepIdx;
+          } else if (msg.id === 3) {
+            done(createdId);
           }
         }
-
-        const stateRes = await fetch(`http://${lsAddr}/product.v1.ConversationService/GetConversation`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": csrf
-          },
-          body: JSON.stringify({ conversationId: desktopConvId }),
-          signal: AbortSignal.timeout(2000)
-        });
-        if (stateRes.ok) {
-          const st = (await stateRes.json()) as { state?: { runState?: string } };
-          if (st.state?.runState === "RUN_STATE_IDLE") {
-            idleTicks++;
-          } else {
-            idleTicks = 0;
-          }
-        }
-
-        if (idleTicks >= 2) {
-          clearInterval(poller);
-          this.activeDesktopPollers.delete(conv.id);
-          this.activeAbortControllers.delete(conv.id);
-          this.store.appendEvent(conv.id, turnId, { type: "thinkingDelta", delta: "", completed: true });
-          this.store.appendEvent(conv.id, turnId, { type: "textDelta", delta: "", completed: true });
-          this.emitDiffSummary(conv.id, turnId, conv.projectId);
-          this.store.appendEvent(conv.id, turnId, {
-            type: "runStateChanged",
-            state: "RUN_STATE_IDLE",
-            focus: "已完成（已同步桌面端）"
-          });
-          this.onPushEvent?.(conv.id, "任务已完成", `${conv.title} 已完成并同步至桌面端`);
-        }
-      } catch {
-        // continue polling
-      }
-    }, 350);
-
-    this.activeDesktopPollers.set(conv.id, poller);
-  }
-
-  private watchDesktopConversationRun(conversationId: string): void {
-    const existing = this.activeDesktopPollers.get(conversationId);
-    if (existing) clearInterval(existing);
-    const timer = setInterval(() => {
-      this.syncTranscriptForConversation(conversationId);
-    }, 500);
-    this.activeDesktopPollers.set(conversationId, timer);
+      });
+      proc.on("error", () => done(null));
+      proc.on("close", () => done(createdId));
+      send({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "agy-bridge", version: "1.0.0" } }
+      });
+    });
   }
 
   /**
-   * Executes real Antigravity CLI (`agy -p --output-format stream-json`) with verified valid model names,
-   * `--mode auto --dangerously-skip-permissions` so tools never fail with non-interactive permission denials,
-   * true `--conversation` resumption for completed desktop sessions, and accurate `tool_info` parsing.
+   * Unified in-place execution engine via `agy acp --app-data-dir antigravity --stdio`.
+   * Appends turns directly to the exact same conversation UUID used by Desktop Antigravity
+   * (zero duplicate sessions, zero history-summary hacks, full KV-cache reuse, live streaming & approvals).
    */
-  private async runViaAgyStreamJson(
+  private async runViaDesktopAcp(
     conv: Conversation,
     turnId: string,
     text: string,
     model: string,
     effort: string,
     references: ContextReference[],
+    attachments: { id: string; fileName: string; mimeType: string; dataBase64?: string }[],
     signal: AbortSignal
   ): Promise<void> {
     const project = this.store.getProject(conv.projectId);
     const cwd = project?.rootPath && fs.existsSync(project.rootPath) ? project.rootPath : process.cwd();
-    const validModel = resolveValidAgyCliModel(model, effort);
+    const hostSettings = this.store.getHostSettings();
 
     const refPrefix = references.length > 0
-      ? `Context references:\n${references.map((r) => `- [${r.displayLabel}] (${r.value})`).join("\n")}\n\n`
+      ? `参考上下文：\n${references.map((r) => `- ${r.displayLabel} (${r.value})`).join("\n")}\n\n`
       : "";
     const fullPrompt = `${refPrefix}${text}`;
 
-    // Determine target conversation ID to resume (supports seamless handoff from completed desktop UUID sessions)
     const isUuidConv = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(conv.id);
-    const resumeSessionId = this.cliSessionMap.get(conv.id) || (isUuidConv ? conv.id : undefined);
+    const targetResumeId = this.cliSessionMap.get(conv.id) || (isUuidConv ? conv.id : undefined);
+
+    const acpArgs = ["acp", "--app-data-dir", this.appDataDirName, "--stdio"];
+    if (hostSettings.toolExecutionPolicy === "always-proceed") {
+      acpArgs.push("--dangerously-skip-permissions");
+    }
 
     this.activeCliRelayConvs.add(conv.id);
-    try {
-      const outcome = await this.executeAgyCliProcess({
-        conv,
-        turnId,
-        prompt: fullPrompt,
-        validModel,
-        cwd,
-        resumeSessionId,
-        signal
-      });
-
-      // If resuming an older desktop session ID failed cleanly before streaming anything, retry with recent history context
-      if (!signal.aborted && outcome.exitCode !== 0 && !outcome.streamedAnyText && resumeSessionId) {
-        const contextSummary = this.buildRecentHistoryFallbackContext(conv.id);
-        const fallbackPrompt = contextSummary
-          ? `以下是该会话此前的对话上下文摘要，请基于这些上下文继续完成用户的新请求：\n\n${contextSummary}\n\n---\n用户最新指令：\n${fullPrompt}`
-          : fullPrompt;
-
-        this.store.appendEvent(conv.id, turnId, {
-          type: "runStateChanged",
-          state: "RUN_STATE_RUNNING",
-          focus: "正在以接力上下文续接会话..."
-        });
-
-        const retryOutcome = await this.executeAgyCliProcess({
-          conv,
-          turnId,
-          prompt: fallbackPrompt,
-          validModel,
-          cwd,
-          resumeSessionId: undefined,
-          signal
-        });
-
-        if (!signal.aborted) {
-          this.finalizeCliTurn(conv, turnId, retryOutcome);
-        }
-        return;
-      }
-
-      if (!signal.aborted) {
-        this.finalizeCliTurn(conv, turnId, outcome);
-      }
-    } finally {
-      this.activeCliRelayConvs.delete(conv.id);
-      this.advanceMirroredStepIndexToLatest(conv.id);
-    }
-  }
-
-  private async executeAgyCliProcess(opts: {
-    conv: Conversation;
-    turnId: string;
-    prompt: string;
-    validModel: string;
-    cwd: string;
-    resumeSessionId?: string;
-    signal: AbortSignal;
-  }): Promise<{ exitCode: number | null; streamedAnyText: boolean; lastError: string | null }> {
-    const { conv, turnId, prompt, validModel, cwd, resumeSessionId, signal } = opts;
-    const args = [
-      "-p", prompt,
-      "--model", validModel,
-      "--output-format", "stream-json",
-      "--mode", "auto",
-      "--dangerously-skip-permissions"
-    ];
-
-    if (resumeSessionId) {
-      args.push("--conversation", resumeSessionId);
-    }
-
-    const proc = spawn("agy", args, {
-      cwd,
-      env: { ...process.env },
-      stdio: ["ignore", "pipe", "pipe"]
-    });
-    this.activeChildProcs.set(conv.id, proc);
-
-    const onAbort = () => {
-      try {
-        proc.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-
-    let stdoutBuf = "";
-    let stderrText = "";
     let streamedAnyText = false;
-    let lastError: string | null = null;
+    let activeSessionId = targetResumeId || "";
+    const toolCallState = new Map<string, { toolName: string; summary: string; argsJson: string; startedAtMs: number }>();
 
-    const handleLine = (line: string) => {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("{")) return;
-      let evt: Record<string, unknown>;
-      try {
-        evt = JSON.parse(trimmed) as Record<string, unknown>;
-      } catch {
-        return;
-      }
+    try {
+      const proc = spawn("agy", acpArgs, {
+        cwd,
+        env: { ...process.env },
+        stdio: ["pipe", "pipe", "pipe"]
+      });
+      this.activeChildProcs.set(conv.id, proc);
 
-      const eventType = String(evt.event || "");
-      if (eventType === "init") {
-        const cid = String(evt.conversation_id || "");
-        if (cid) this.cliSessionMap.set(conv.id, cid);
+      let nextRpcId = 1;
+      let stdoutBuf = "";
+      let stderrText = "";
+      const pendingRpc = new Map<number, { resolve: (val: Record<string, unknown>) => void; reject: (err: Error) => void }>();
+
+      const sendRaw = (payload: Record<string, unknown>) => {
+        if (!proc.stdin || proc.stdin.destroyed) return;
+        proc.stdin.write(JSON.stringify(payload) + "\n");
+      };
+
+      const callRpc = (method: string, params: Record<string, unknown>, timeoutMs = 0): Promise<Record<string, unknown>> => {
+        const id = nextRpcId++;
+        return new Promise((resolve, reject) => {
+          let timer: NodeJS.Timeout | undefined;
+          if (timeoutMs > 0) {
+            timer = setTimeout(() => {
+              pendingRpc.delete(id);
+              reject(new Error(`ACP ${method} timed out`));
+            }, timeoutMs);
+          }
+          pendingRpc.set(id, {
+            resolve: (val) => {
+              if (timer) clearTimeout(timer);
+              resolve(val);
+            },
+            reject: (err) => {
+              if (timer) clearTimeout(timer);
+              reject(err);
+            }
+          });
+          sendRaw({ jsonrpc: "2.0", id, method, params });
+        });
+      };
+
+      const handlePermissionRequest = async (reqId: unknown, params: Record<string, unknown>) => {
+        const toolCall = (params.toolCall || {}) as Record<string, unknown>;
+        const options = Array.isArray(params.options)
+          ? (params.options as Array<{ optionId?: string; kind?: string; name?: string }>)
+          : [];
+        const toolName = String(toolCall.name || toolCall.title || "tool");
+        const rawInput = (toolCall.rawInput && typeof toolCall.rawInput === "object")
+          ? (toolCall.rawInput as Record<string, unknown>)
+          : {};
+        const commandOrTarget = summarizeToolArgs(toolName, rawInput) || String(toolCall.title || toolName);
+        const risk = classifyRisk(toolName, commandOrTarget);
+
+        const pickOption = (decision: ApprovalDecision): string => {
+          if (decision === "APPROVAL_DECISION_DENY") {
+            return options.find((o) => String(o.kind || "").includes("reject"))?.optionId
+              || options[options.length - 1]?.optionId || "reject_once";
+          }
+          if (decision === "APPROVAL_DECISION_APPROVE_ALWAYS") {
+            return options.find((o) => String(o.kind || "").includes("allow_always"))?.optionId
+              || options.find((o) => String(o.kind || "").includes("allow"))?.optionId
+              || options[0]?.optionId || "allow_always";
+          }
+          return options.find((o) => String(o.kind || "").includes("allow_once"))?.optionId
+            || options.find((o) => String(o.kind || "").includes("allow"))?.optionId
+            || options[0]?.optionId || "allow_once";
+        };
+
+        if (hostSettings.toolExecutionPolicy === "always-proceed") {
+          sendRaw({ jsonrpc: "2.0", id: reqId, result: { outcome: { outcome: "selected", optionId: pickOption("APPROVAL_DECISION_APPROVE_ONCE") } } });
+          return;
+        }
+
+        const approvalId = `apr_${crypto.randomBytes(5).toString("hex")}`;
+        this.store.appendEvent(conv.id, turnId, {
+          type: "approvalRequest",
+          approval: {
+            approvalId,
+            toolName,
+            title: String(toolCall.title || `允许执行 ${toolName}？`),
+            commandOrTarget,
+            rationale: risk.riskLevel === "RISK_LEVEL_HIGH"
+              ? "检测到高危系统或破坏性操作，需要移动端 Face ID 确认。"
+              : "Antigravity 请求授权执行该操作。",
+            riskLevel: risk.riskLevel,
+            requireBiometric: risk.requireBiometric
+          }
+        });
         this.store.appendEvent(conv.id, turnId, {
           type: "runStateChanged",
-          state: "RUN_STATE_RUNNING",
-          focus: `${validModel} 推理中...`
+          state: "RUN_STATE_WAITING_APPROVAL",
+          focus: `等待审批: ${toolName}`
         });
-      } else if (eventType === "step_update") {
-        const su = (evt.step_update || {}) as Record<string, unknown>;
-        const stepType = String(su.step_type || "");
-        const state = String(su.state || "");
-        const thinkingDelta = String(su.thinking_delta || su.thought_delta || "");
-        const textDelta = String(su.text_delta || "");
+        this.onPushEvent?.(conv.id, "需要审批操作", commandOrTarget, risk.riskLevel, approvalId);
 
-        if (thinkingDelta) {
-          this.store.appendEvent(conv.id, turnId, {
-            type: "thinkingDelta",
-            delta: thinkingDelta,
-            completed: state === "DONE"
+        const decision = await new Promise<ApprovalDecision>((resolve) => {
+          const onAbortWait = () => {
+            this.pendingApprovals.delete(approvalId);
+            resolve("APPROVAL_DECISION_DENY");
+          };
+          signal.addEventListener("abort", onAbortWait, { once: true });
+          this.pendingApprovals.set(approvalId, {
+            approvalId,
+            conversationId: conv.id,
+            turnId,
+            resolve: (d) => {
+              signal.removeEventListener("abort", onAbortWait);
+              resolve(d);
+            }
           });
-        }
-        if (textDelta) {
-          streamedAnyText = true;
-          this.store.appendEvent(conv.id, turnId, {
-            type: "textDelta",
-            delta: textDelta,
-            completed: false
-          });
-        }
-        if (stepType && stepType !== "user_input" && stepType !== "agent_response" && stepType !== "system_message") {
-          const toolInfo = (su.tool_info && typeof su.tool_info === "object")
-            ? (su.tool_info as Record<string, unknown>)
-            : {};
-          const resolvedToolName = String(su.tool_name || toolInfo.name || stepType || "tool");
-          const rawParams = (toolInfo.parameters && typeof toolInfo.parameters === "object")
-            ? (toolInfo.parameters as Record<string, unknown>)
-            : (su.args && typeof su.args === "object" ? (su.args as Record<string, unknown>) : {});
-          const rawOutput = String(toolInfo.output || su.output || "");
-          const rawErr = String(toolInfo.error || su.error || "");
+        });
+
+        sendRaw({
+          jsonrpc: "2.0",
+          id: reqId,
+          result: { outcome: { outcome: "selected", optionId: pickOption(decision) } }
+        });
+      };
+
+      const handleUpdate = (u: Record<string, unknown>) => {
+        const kind = String(u.sessionUpdate || u.type || "");
+        if (kind === "agent_thought_chunk") {
+          const content = (u.content || {}) as Record<string, unknown>;
+          const delta = typeof content.text === "string" ? content.text : "";
+          if (delta) {
+            this.store.appendEvent(conv.id, turnId, {
+              type: "thinkingDelta",
+              delta,
+              completed: false
+            });
+          }
+        } else if (kind === "agent_message_chunk") {
+          const content = (u.content || {}) as Record<string, unknown>;
+          const delta = typeof content.text === "string" ? content.text : "";
+          if (delta) {
+            streamedAnyText = true;
+            this.store.appendEvent(conv.id, turnId, {
+              type: "textDelta",
+              delta,
+              completed: false
+            });
+          }
+        } else if (kind === "tool_call" || kind === "tool_call_update") {
+          const callId = String(u.toolCallId || `acp_tool_${Date.now()}`);
+          const prev = toolCallState.get(callId);
+          const rawArgs = (u.args && typeof u.args === "object")
+            ? (u.args as Record<string, unknown>)
+            : ((u.rawInput && typeof u.rawInput === "object") ? (u.rawInput as Record<string, unknown>) : {});
+          const toolName = String(u.name || prev?.toolName || u.kind || "tool");
           const summary =
-            String(su.summary || su.title || "").trim() ||
-            summarizeToolArgs(resolvedToolName, rawParams);
-          const callId = `cli_step_${su.step_index ?? Date.now()}`;
-          const status = state === "DONE" ? "succeeded" : state === "ERROR" ? "failed" : "running";
-          const outputPreview = (rawErr ? `Error: ${rawErr}\n${rawOutput}` : rawOutput).trim().slice(0, 700);
+            String(u.title || "").trim() ||
+            summarizeToolArgs(toolName, rawArgs) ||
+            prev?.summary ||
+            toolName;
+          const argsJson = Object.keys(rawArgs).length > 0
+            ? JSON.stringify(rawArgs).slice(0, 600)
+            : (prev?.argsJson || "{}");
+          const startedAtMs = prev?.startedAtMs || Date.now();
+          toolCallState.set(callId, { toolName, summary, argsJson, startedAtMs });
+
+          const rawStatus = String(u.status || "in_progress").toLowerCase();
+          const status: "running" | "succeeded" | "failed" | "rejected" =
+            rawStatus === "completed" || rawStatus === "done" || rawStatus === "succeeded" ? "succeeded" :
+            rawStatus === "failed" || rawStatus === "error" ? "failed" :
+            rawStatus === "cancelled" || rawStatus === "rejected" ? "rejected" : "running";
+
+          let outputPreview = "";
+          if (u.rawOutput !== undefined) {
+            outputPreview = typeof u.rawOutput === "string"
+              ? u.rawOutput.slice(0, 700)
+              : JSON.stringify(u.rawOutput).slice(0, 700);
+          }
 
           if (status === "running") {
             this.store.appendEvent(conv.id, turnId, {
               type: "runStateChanged",
               state: "RUN_STATE_RUNNING",
-              focus: `执行 ${resolvedToolName}: ${summary.slice(0, 48)}`
+              focus: `执行 ${toolName}: ${summary.slice(0, 48)}`
             });
-          } else if (status === "failed" && rawErr) {
-            lastError = `${resolvedToolName}: ${rawErr}`;
           }
 
           this.store.appendEvent(conv.id, turnId, {
             type: "toolCall",
             toolCall: {
               callId,
-              toolName: resolvedToolName,
-              category: inferToolCategory(resolvedToolName),
+              toolName,
+              category: inferToolCategory(toolName),
               summary,
-              argumentsJson: JSON.stringify(rawParams).slice(0, 600),
+              argumentsJson: argsJson,
               outputPreview,
               status,
-              durationMs: typeof su.duration_seconds === "number" ? Math.round(su.duration_seconds * 1000) : 0
+              durationMs: status === "running" ? 0 : Math.max(1, Date.now() - startedAtMs)
             }
           });
-        }
-      } else if (eventType === "result") {
-        const resObj = (evt.result || {}) as Record<string, unknown>;
-        const cid = String(resObj.conversation_id || "");
-        if (cid) this.cliSessionMap.set(conv.id, cid);
-        if (String(resObj.status) === "ERROR") {
-          lastError = String(resObj.error || "Antigravity 执行返回错误");
-        } else {
-          const finalText = String(resObj.response || "");
-          if (!streamedAnyText && finalText) {
-            streamedAnyText = true;
-            this.store.appendEvent(conv.id, turnId, { type: "textDelta", delta: finalText, completed: true });
-          } else if (streamedAnyText) {
-            this.store.appendEvent(conv.id, turnId, { type: "textDelta", delta: "", completed: true });
+        } else if (kind === "session_info_update") {
+          const newTitle = typeof u.title === "string" ? u.title.trim() : "";
+          if (newTitle && newTitle !== conv.title && (conv.title === "新对话" || conv.title === "New Conversation" || conv.title === "未命名对话")) {
+            this.store.updateConversationFields(conv.id, { title: newTitle });
           }
         }
-      }
-    };
+      };
 
-    proc.stdout?.on("data", (chunk: Buffer) => {
-      stdoutBuf += chunk.toString("utf8");
-      while (stdoutBuf.includes("\n")) {
-        const nl = stdoutBuf.indexOf("\n");
-        const line = stdoutBuf.slice(0, nl);
-        stdoutBuf = stdoutBuf.slice(nl + 1);
-        handleLine(line);
-      }
-    });
+      proc.stdout?.on("data", (chunk: Buffer) => {
+        stdoutBuf += chunk.toString("utf8");
+        const lines = stdoutBuf.split("\n");
+        stdoutBuf = lines.pop() || "";
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith("{")) continue;
+          let msg: Record<string, unknown>;
+          try {
+            msg = JSON.parse(trimmed) as Record<string, unknown>;
+          } catch {
+            continue;
+          }
 
-    proc.stderr?.on("data", (chunk: Buffer) => {
-      stderrText += chunk.toString("utf8");
-    });
+          if (typeof msg.id === "number" && (msg.result !== undefined || msg.error !== undefined) && !msg.method) {
+            const waiter = pendingRpc.get(msg.id);
+            if (waiter) {
+              pendingRpc.delete(msg.id);
+              if (msg.error) {
+                const errObj = msg.error as { message?: string; data?: unknown };
+                waiter.reject(new Error(errObj.message || JSON.stringify(errObj)));
+              } else {
+                waiter.resolve((msg.result || {}) as Record<string, unknown>);
+              }
+            }
+          } else if (msg.method === "session/update") {
+            const p = (msg.params || {}) as Record<string, unknown>;
+            if (p.update && typeof p.update === "object") {
+              handleUpdate(p.update as Record<string, unknown>);
+            }
+          } else if (msg.method === "session/request_permission" && msg.id !== undefined) {
+            handlePermissionRequest(msg.id, (msg.params || {}) as Record<string, unknown>).catch(() => {});
+          }
+        }
+      });
 
-    const exitCode = await new Promise<number | null>((resolve) => {
-      proc.on("close", (code) => {
-        if (stdoutBuf.trim()) handleLine(stdoutBuf);
+      proc.stderr?.on("data", (chunk: Buffer) => {
+        stderrText += chunk.toString("utf8");
+      });
+
+      const procClosed = new Promise<number | null>((resolve) => {
+        proc.on("close", (code) => {
+          for (const [, waiter] of pendingRpc) {
+            waiter.reject(new Error(stderrText.trim() || `ACP process exited (${code})`));
+          }
+          pendingRpc.clear();
+          resolve(code);
+        });
+      });
+
+      const onAbort = () => {
+        if (activeSessionId) {
+          sendRaw({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: activeSessionId } });
+        }
+        setTimeout(() => {
+          try { proc.kill("SIGTERM"); } catch { /* ignore */ }
+        }, 350);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+
+      try {
+        // 1. Initialize ACP handshake
+        await callRpc("initialize", {
+          protocolVersion: 1,
+          clientCapabilities: {},
+          clientInfo: { name: "agy-bridge", version: "1.0.0" }
+        }, 12_000);
+
+        // 2. Resume exact desktop conversation UUID in-place (or mint once for non-UUID legacy IDs)
+        let sessionResp: Record<string, unknown>;
+        if (targetResumeId) {
+          try {
+            sessionResp = await callRpc("session/resume", {
+              sessionId: targetResumeId,
+              cwd,
+              mcpServers: []
+            }, 20_000);
+            activeSessionId = String(sessionResp.sessionId || targetResumeId);
+          } catch {
+            // Fallback to session/load if resume rejected
+            sessionResp = await callRpc("session/load", {
+              sessionId: targetResumeId,
+              cwd,
+              mcpServers: []
+            }, 20_000);
+            activeSessionId = String(sessionResp.sessionId || targetResumeId);
+          }
+        } else {
+          sessionResp = await callRpc("session/new", { cwd, mcpServers: [] }, 20_000);
+          activeSessionId = String(sessionResp.sessionId || "");
+        }
+
+        if (!activeSessionId) {
+          throw new Error("ACP did not return a valid sessionId");
+        }
+        this.cliSessionMap.set(conv.id, activeSessionId);
+        this.activeAcpHandles.set(conv.id, {
+          sessionId: activeSessionId,
+          cancel: onAbort
+        });
+
+        // 3. Apply selected model & effort cleanly
+        const modelsObj = (sessionResp.models || {}) as {
+          currentModelId?: string;
+          availableModels?: Array<{ modelId: string; name?: string }>;
+        };
+        const targetModelId = resolveAcpModelId(model, effort, modelsObj.availableModels || []);
+        if (targetModelId && targetModelId !== modelsObj.currentModelId) {
+          await callRpc("session/set_model", { sessionId: activeSessionId, modelId: targetModelId }, 8_000).catch(() => {});
+        }
+
+        // 4. Apply execution mode (matches desktop auto-approve for safe tools)
+        const targetModeId = hostSettings.toolExecutionPolicy === "strict" ? "default" : "auto";
+        await callRpc("session/set_mode", { sessionId: activeSessionId, modeId: targetModeId }, 6_000).catch(() => {});
+
+        this.store.appendEvent(conv.id, turnId, {
+          type: "runStateChanged",
+          state: "RUN_STATE_RUNNING",
+          focus: `${model} 思考中...`
+        });
+
+        // 5. Build multimodal prompt blocks (text + optional iOS image attachments)
+        const promptBlocks: Array<Record<string, unknown>> = [{ type: "text", text: fullPrompt }];
+        for (const att of attachments) {
+          if (att.dataBase64 && att.mimeType.startsWith("image/")) {
+            promptBlocks.push({
+              type: "image",
+              data: att.dataBase64,
+              mimeType: att.mimeType
+            });
+          }
+        }
+
+        // 6. Run turn in-place inside the shared Antigravity conversation
+        await callRpc("session/prompt", {
+          sessionId: activeSessionId,
+          prompt: promptBlocks
+        });
+
+        // 7. Release session immediately so switching back to Desktop Antigravity is zero-friction
+        await callRpc("session/close", { sessionId: activeSessionId }, 5_000).catch(() => {});
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+        this.activeAcpHandles.delete(conv.id);
         this.activeChildProcs.delete(conv.id);
         this.activeAbortControllers.delete(conv.id);
-        resolve(code);
-      });
-    });
+        try { proc.stdin?.end(); } catch { /* ignore */ }
+        try { proc.kill("SIGTERM"); } catch { /* ignore */ }
+        await Promise.race([procClosed, new Promise((r) => setTimeout(r, 800))]);
+      }
 
-    signal.removeEventListener("abort", onAbort);
-    const trimmedStderr = stderrText.trim();
-    if (!lastError && exitCode !== 0 && trimmedStderr) {
-      lastError = trimmedStderr;
+      if (!signal.aborted) {
+        this.store.appendEvent(conv.id, turnId, { type: "thinkingDelta", delta: "", completed: true });
+        this.store.appendEvent(conv.id, turnId, { type: "textDelta", delta: "", completed: true });
+        this.emitDiffSummary(conv.id, turnId, conv.projectId);
+        this.store.appendEvent(conv.id, turnId, {
+          type: "runStateChanged",
+          state: "RUN_STATE_IDLE",
+          focus: "已完成"
+        });
+        this.onPushEvent?.(conv.id, "任务已完成", `${conv.title} 已完成回复`);
+      }
+    } finally {
+      this.advanceMirroredStepIndexToLatest(conv.id);
+      this.activeCliRelayConvs.delete(conv.id);
+      // Re-sync cursor after brief flush grace so trailing transcript writes never double-echo
+      setTimeout(() => {
+        if (!this.activeCliRelayConvs.has(conv.id)) {
+          this.advanceMirroredStepIndexToLatest(conv.id);
+        }
+      }, 650);
     }
-    return { exitCode, streamedAnyText, lastError };
   }
 
-  private finalizeCliTurn(
-    conv: Conversation,
-    turnId: string,
-    outcome: { exitCode: number | null; streamedAnyText: boolean; lastError: string | null }
-  ): void {
-    if ((outcome.exitCode !== 0 || outcome.lastError) && !outcome.streamedAnyText) {
-      this.emitError(conv.id, turnId, outcome.lastError || `agy exited with code ${outcome.exitCode}`);
-      return;
-    }
-    this.store.appendEvent(conv.id, turnId, { type: "thinkingDelta", delta: "", completed: true });
-    this.store.appendEvent(conv.id, turnId, { type: "textDelta", delta: "", completed: true });
-    this.emitDiffSummary(conv.id, turnId, conv.projectId);
-    this.store.appendEvent(conv.id, turnId, {
-      type: "runStateChanged",
-      state: "RUN_STATE_IDLE",
-      focus: "已完成"
-    });
-    this.onPushEvent?.(conv.id, "任务已完成", `${conv.title} 已完成回复`);
+  private recordRecentMobilePrompt(conversationId: string, text: string): void {
+    const now = Date.now();
+    const list = (this.recentMobilePrompts.get(conversationId) || []).filter((x) => now - x.atMs < 20_000);
+    list.push({ text: text.trim(), atMs: now });
+    this.recentMobilePrompts.set(conversationId, list);
   }
 
-  private buildRecentHistoryFallbackContext(conversationId: string): string {
-    const events = this.store.getEventsAfter(conversationId, 0, 400);
-    const snippets: string[] = [];
-    let currentAssistant = "";
-    const flushAssistant = () => {
-      if (currentAssistant.trim()) {
-        snippets.push(`Assistant: ${currentAssistant.trim().slice(0, 600)}`);
-        currentAssistant = "";
-      }
-    };
-    for (const evt of events) {
-      if (evt.payload.type === "userMessage") {
-        flushAssistant();
-        snippets.push(`User: ${evt.payload.text.trim().slice(0, 400)}`);
-      } else if (evt.payload.type === "textDelta") {
-        currentAssistant += evt.payload.delta;
-      }
+  private consumeRecentMobilePrompt(conversationId: string, text: string): boolean {
+    const now = Date.now();
+    const list = (this.recentMobilePrompts.get(conversationId) || []).filter((x) => now - x.atMs < 20_000);
+    const trimmed = text.trim();
+    const idx = list.findIndex((x) => x.text === trimmed || trimmed.endsWith(x.text));
+    if (idx === -1) {
+      this.recentMobilePrompts.set(conversationId, list);
+      return false;
     }
-    flushAssistant();
-    // Exclude the very last user message we are currently sending
-    if (snippets.length > 0 && snippets[snippets.length - 1].startsWith("User:")) {
-      snippets.pop();
-    }
-    return snippets.slice(-8).join("\n\n");
+    list.splice(idx, 1);
+    this.recentMobilePrompts.set(conversationId, list);
+    return true;
   }
 
   private advanceMirroredStepIndexToLatest(conversationId: string): void {
     const transcriptPath = path.join(this.appDataDir, "brain", conversationId, ".system_generated", "logs", "transcript.jsonl");
     if (!fs.existsSync(transcriptPath)) return;
     try {
-      const lines = fs.readFileSync(transcriptPath, "utf8").split("\n");
+      const stat = fs.statSync(transcriptPath);
+      const raw = fs.readFileSync(transcriptPath, "utf8");
+      const lines = raw.split("\n");
       let maxIdx = this.mirroredStepIndices.get(conversationId) ?? -1;
       for (const line of lines) {
         const trimmed = line.trim();
@@ -1080,6 +1173,12 @@ export class AntigravityAdapter {
       if (maxIdx >= 0) {
         this.mirroredStepIndices.set(conversationId, maxIdx);
       }
+      this.transcriptFileCursors.set(conversationId, {
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        offset: stat.size,
+        remainder: ""
+      });
     } catch {
       // ignore
     }
@@ -1132,6 +1231,15 @@ export class AntigravityAdapter {
   }
 
   public cancelRun(conversationId: string): boolean {
+    const handle = this.activeAcpHandles.get(conversationId);
+    if (handle) {
+      try {
+        handle.cancel();
+      } catch {
+        // ignore
+      }
+      this.activeAcpHandles.delete(conversationId);
+    }
     const abort = this.activeAbortControllers.get(conversationId);
     if (abort) {
       abort.abort();
@@ -1372,26 +1480,50 @@ export class AntigravityAdapter {
   }
 }
 
-function resolveValidAgyCliModel(model: string, effort: string): string {
-  const m = model.toLowerCase();
+export function resolveAcpModelId(
+  model: string,
+  effort: string,
+  availableModels: Array<{ modelId: string; name?: string }> = []
+): string {
+  const m = (model || "").toLowerCase();
   const effLower = (effort || "high").toLowerCase();
-  const effCap =
-    effLower === "xhigh" || effLower === "max" ? "XHigh" :
-    effLower === "low" ? "Low" :
-    effLower === "medium" ? "Medium" : "High";
+  const eff =
+    effLower === "xhigh" || effLower === "max" ? "xhigh" :
+    effLower === "low" ? "low" :
+    effLower === "medium" ? "medium" : "high";
 
-  if (m.includes("neon")) return `Gemini 4 Neon (${effCap})`;
-  if (m.includes("carbon")) {
-    const validCarbonEff = effCap === "XHigh" ? "High" : effCap;
-    return `Gemini 4 Carbon (${validCarbonEff})`;
+  // Direct exact match against available ACP model IDs first
+  if (availableModels.some((x) => x.modelId.toLowerCase() === m)) {
+    return availableModels.find((x) => x.modelId.toLowerCase() === m)!.modelId;
   }
-  if (m.includes("helium")) return `Gemini Helium (${effCap})`;
-  if (m.includes("hydrogen")) {
-    const validHydEff = effCap === "XHigh" ? "XHigh" : "High";
-    return `Gemini 4 Hydrogen (${validHydEff})`;
+
+  let candidate = `gemini-4-neon-${eff}`;
+  if (m.includes("opus")) {
+    candidate = `claude-opus-5-5-${eff === "xhigh" ? "high" : eff}`;
+  } else if (m.includes("sonnet")) {
+    candidate = `claude-sonnet-5-5-${eff === "xhigh" ? "high" : eff}`;
+  } else if (m.includes("orchestrator")) {
+    candidate = m.includes("neon") ? "gemini-pro-orchestrator-neon" : "gemini-pro-orchestrator";
+  } else if (m.includes("carbon")) {
+    candidate = `gemini-4-carbon-${eff === "xhigh" ? "high" : eff}`;
+  } else if (m.includes("helium")) {
+    candidate = `gemini-helium-${eff}`;
+  } else if (m.includes("hydrogen")) {
+    candidate = `gemini-4-hydrogen-${eff}`;
+  } else if (m.includes("neon")) {
+    candidate = `gemini-4-neon-${eff}`;
   }
-  // Default to Neon (High) which is valid across paid Pro/Ultra plans, or Hydrogen fallback
-  return `Gemini 4 Neon (${effCap})`;
+
+  if (availableModels.length === 0) return candidate;
+  const exact = availableModels.find((x) => x.modelId === candidate);
+  if (exact) return exact.modelId;
+
+  // Fallback to same family if specific effort tier isn't offered
+  const family = candidate.replace(/-(low|medium|high|xhigh)$/, "");
+  const sameFamily = availableModels.find((x) => x.modelId.startsWith(family));
+  if (sameFamily) return sameFamily.modelId;
+
+  return availableModels[0].modelId;
 }
 
 function mapModelToConversationServiceTier(model: string): "pro" | "flash" | "flash_lite" {

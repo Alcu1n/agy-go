@@ -60,6 +60,8 @@ async function main() {
     console.log(`  Tailscale    : ${qr.tailscaleHostname || "(not detected)"}`);
     console.log(`  Mode         : ${opts.demo ? "Demo Interactive Stream" : "Real Antigravity ACP + Desktop Mirror"}`);
     console.log(`  Workspaces   : ${(opts.workspaces as string[]).join(", ")}`);
+    console.log(`  Pairing Code : ${qr.pairingCode || "------"} (5m one-time PIN)`);
+    console.log(`  Deep Link    : ${qr.deepLink || ""}`);
     console.log("\n  Pairing QR Payload (paste or scan in Agy Go iOS):");
     console.log(`  ${JSON.stringify(qr)}\n`);
 

@@ -14,7 +14,11 @@ export class HostDiscoveryAndPower {
       args.push(`${k}=${v}`);
     }
     try {
-      this.bonjourProc = spawn("dns-sd", args, { stdio: "ignore" });
+      const child = spawn("dns-sd", args, { stdio: "ignore", detached: false });
+      child.on("error", () => {
+        if (this.bonjourProc === child) this.bonjourProc = null;
+      });
+      this.bonjourProc = child;
     } catch {
       this.bonjourProc = null;
     }

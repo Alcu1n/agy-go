@@ -38,9 +38,14 @@ export class AgyBridgeServer {
   private httpsServer: https.Server | null = null;
   private relayPollTimer: NodeJS.Timeout | null = null;
   private agyVersion = "1.5.21";
+  private readonly startedAtMs = Date.now();
+  private actualHttpPort: number;
+  private actualTlsPort?: number;
 
   constructor(opts: BridgeServerOptions) {
     this.opts = opts;
+    this.actualHttpPort = opts.port;
+    this.actualTlsPort = opts.tlsPort;
     this.store = new EventStore(opts.dataDir);
     this.security = new SecurityManager(opts.dataDir);
     this.workspace = new WorkspaceEngine(this.store);
@@ -203,22 +208,75 @@ export class AgyBridgeServer {
     });
   }
 
-  public getPairingQRPayload(): PairingQRPayload {
-    const ticket = this.security.getActiveTicket();
-    const useTls = Boolean(this.httpsServer && this.opts.tlsPort);
-    return {
+  public buildPairingDeepLink(payload: Omit<PairingQRPayload, "deepLink">): string {
+    const params = new URLSearchParams();
+    params.set("v", String(payload.v));
+    params.set("id", payload.hostId);
+    params.set("n", payload.hostName);
+    params.set("h", payload.lanHost);
+    params.set("p", String(payload.lanPort));
+    params.set("tls", payload.tlsEnabled ? "1" : "0");
+    params.set("s", payload.pairingSecret);
+    if (payload.pairingCode) params.set("c", payload.pairingCode);
+    if (payload.tailscaleHostname) params.set("t", payload.tailscaleHostname);
+    if (payload.spkiSha256) params.set("pin", payload.spkiSha256);
+    if (payload.relayUrl) params.set("r", payload.relayUrl);
+    if (payload.relayChannelId && payload.relayUrl) params.set("rc", payload.relayChannelId);
+    return `agygo://pair?${params.toString().replace(/\+/g, "%20")}`;
+  }
+
+  public getPairingQRPayload(forceRotate = false): PairingQRPayload {
+    const ticket = forceRotate ? this.security.createPairingTicket() : this.security.getActiveTicket();
+    const useTls = Boolean(this.httpsServer && this.actualTlsPort);
+    const base: Omit<PairingQRPayload, "deepLink"> = {
       v: 1,
       hostId: this.security.identity.hostId,
       hostName: this.security.identity.hostName,
       lanHost: this.discovery.detectLanIp(),
-      lanPort: useTls ? (this.opts.tlsPort || this.opts.port) : this.opts.port,
+      lanPort: useTls ? (this.actualTlsPort || this.actualHttpPort) : this.actualHttpPort,
       tlsEnabled: useTls,
       spkiSha256: this.security.identity.spkiSha256,
       pairingSecret: ticket.secret,
+      pairingCode: ticket.code,
+      expiresAtMs: ticket.expiresAtMs,
       tailscaleHostname: this.discovery.detectTailscaleHostname(),
       relayUrl: this.opts.relayUrl,
       relayChannelId: this.security.identity.relayChannelId,
       hostX25519PubKey: this.security.identity.x25519PublicKeyBase64
+    };
+    return { ...base, deepLink: this.buildPairingDeepLink(base) };
+  }
+
+  public getAdminStatus(forceRotatePairing = false): Record<string, unknown> {
+    const qr = this.getPairingQRPayload(forceRotatePairing);
+    const conversations = this.store.listConversations(undefined, false);
+    const activeRunCount = conversations.filter(
+      (c) => c.runState === "RUN_STATE_RUNNING" || c.runState === "RUN_STATE_WAITING_APPROVAL" || c.runState === "RUN_STATE_WAITING_ANSWER"
+    ).length;
+    return {
+      ok: true,
+      pid: process.pid,
+      mode: this.opts.demoMode ? "demo" : "live",
+      hostId: this.security.identity.hostId,
+      hostName: this.security.identity.hostName,
+      lanIp: this.discovery.detectLanIp(),
+      tailscaleIp: this.discovery.detectTailscaleHostname() || null,
+      httpPort: this.actualHttpPort,
+      tlsPort: this.actualTlsPort || null,
+      tlsEnabled: Boolean(this.httpsServer && this.actualTlsPort),
+      protocolVersion: "1.0.0",
+      agyVersion: this.agyVersion,
+      uptimeSec: Math.max(0, Math.floor((Date.now() - this.startedAtMs) / 1000)),
+      keepAwake: this.discovery.isKeepAwakeActive(),
+      projectCount: this.store.listProjects().length,
+      conversationCount: conversations.length,
+      activeRunCount,
+      pairedDevices: this.security.listDevices().sort((a, b) => b.lastSeenMs - a.lastSeenMs),
+      pairingCode: qr.pairingCode || "",
+      pairingExpiresAtMs: qr.expiresAtMs || 0,
+      pairingDeepLink: qr.deepLink || "",
+      pairingQrJson: JSON.stringify(qr),
+      spkiSha256: this.security.identity.spkiSha256
     };
   }
 
@@ -234,6 +292,7 @@ export class AgyBridgeServer {
       this.httpServer!.listen(this.opts.port, host, () => resolve());
     });
     const actualPort = (this.httpServer.address() as { port: number }).port;
+    this.actualHttpPort = actualPort;
 
     let actualTlsPort: number | undefined;
     if (this.opts.tlsPort !== undefined && this.security.identity.tlsCertPem && this.security.identity.tlsKeyPem) {
@@ -253,16 +312,22 @@ export class AgyBridgeServer {
         this.httpsServer!.listen(this.opts.tlsPort, host, () => resolve());
       });
       actualTlsPort = (this.httpsServer.address() as { port: number }).port;
+      this.actualTlsPort = actualTlsPort;
     }
 
     // Broadcast Bonjour service on LAN
     this.discovery.startBonjour(this.security.identity.hostName, actualTlsPort || actualPort, {
       hostId: this.security.identity.hostId,
+      name: this.security.identity.hostName,
       lanIp: this.discovery.detectLanIp(),
       proto: "v1",
       tls: actualTlsPort ? "1" : "0",
       httpPort: String(actualPort),
       spki: this.security.identity.spkiSha256.slice(0, 16)
+    });
+
+    process.once("exit", () => {
+      this.discovery.stopAll();
     });
 
     // Keep awake dynamically when host settings enabled and runs active
@@ -309,6 +374,11 @@ export class AgyBridgeServer {
     return this.security.authenticateToken(token) !== null;
   }
 
+  private isLoopback(req: http.IncomingMessage): boolean {
+    const remoteAddr = (req.socket.remoteAddress || "").replace(/^::ffff:/, "");
+    return remoteAddr === "127.0.0.1" || remoteAddr === "::1";
+  }
+
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Connect-Protocol-Version, X-Agy-Client-Id");
@@ -322,20 +392,62 @@ export class AgyBridgeServer {
     const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
     const pathname = url.pathname;
 
-    // Public endpoints: health, pairing, pairing QR (loopback only)
+    // Public endpoints: health, pairing, pairing QR (local/Tailscale only)
     if (pathname === "/health" && req.method === "GET") {
+      const conversations = this.store.listConversations(undefined, false);
+      const activeRunCount = conversations.filter(
+        (c) => c.runState === "RUN_STATE_RUNNING" || c.runState === "RUN_STATE_WAITING_APPROVAL" || c.runState === "RUN_STATE_WAITING_ANSWER"
+      ).length;
       sendJson(res, 200, {
         ok: true,
         hostId: this.security.identity.hostId,
         hostName: this.security.identity.hostName,
+        lanIp: this.discovery.detectLanIp(),
+        httpPort: this.actualHttpPort,
+        tlsEnabled: Boolean(this.httpsServer && this.actualTlsPort),
         protocolVersion: "1.0.0",
         agyVersion: this.agyVersion,
         spkiSha256: this.security.identity.spkiSha256,
         keepAwake: this.discovery.isKeepAwakeActive(),
         tailscaleHostname: this.discovery.detectTailscaleHostname() || null,
         pairedDeviceCount: this.security.listDevices().length,
+        projectCount: this.store.listProjects().length,
+        conversationCount: conversations.length,
+        activeRunCount,
         demoMode: Boolean(this.opts.demoMode)
       });
+      return;
+    }
+
+    // Loopback-only local companion app admin APIs (used by Agy Go Bridge macOS Menu Bar app)
+    if (pathname.startsWith("/v1/admin/")) {
+      if (!this.isLoopback(req)) {
+        sendJson(res, 403, { error: "Admin endpoints are restricted to loopback (127.0.0.1)" });
+        return;
+      }
+      if (pathname === "/v1/admin/status" && req.method === "GET") {
+        sendJson(res, 200, this.getAdminStatus(false));
+        return;
+      }
+      if (pathname === "/v1/admin/rotate-pairing" && req.method === "POST") {
+        sendJson(res, 200, this.getAdminStatus(true));
+        return;
+      }
+      if (pathname === "/v1/admin/devices/revoke" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const revoked = this.security.revokeDevice(String(body.clientId || ""));
+        sendJson(res, 200, { revoked, ...this.getAdminStatus(false) });
+        return;
+      }
+      if (pathname === "/v1/admin/keep-awake" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const enabled = Boolean(body.enabled);
+        const active = this.discovery.setKeepAwake(enabled);
+        this.store.saveHostSettings({ ...this.store.getHostSettings(), keepAwakeOnActiveRun: enabled });
+        sendJson(res, 200, { keepAwake: active });
+        return;
+      }
+      sendJson(res, 404, { error: `Unknown admin endpoint: ${pathname}` });
       return;
     }
 
@@ -357,22 +469,30 @@ export class AgyBridgeServer {
 
     if (pathname === "/v1/pair" && req.method === "POST") {
       const body = await readJsonBody(req);
-      const device = this.security.pairDevice({
-        pairingSecret: String(body.pairingSecret || ""),
-        clientId: String(body.clientId || `ios_${crypto.randomBytes(4).toString("hex")}`),
-        clientName: String(body.clientName || "iPhone"),
-        publicKeyBase64: String(body.clientPublicKey || ""),
-        allowDevBypass: Boolean(this.opts.allowDevBypassPairing)
-      });
-      sendJson(res, 200, {
-        authToken: device.authToken,
-        hostId: this.security.identity.hostId,
-        hostName: this.security.identity.hostName,
-        spkiSha256: this.security.identity.spkiSha256,
-        hostX25519PubKey: this.security.identity.x25519PublicKeyBase64,
-        tailscaleHostname: this.discovery.detectTailscaleHostname() || "",
-        relayChannelId: this.security.identity.relayChannelId
-      });
+      try {
+        const device = this.security.pairDevice({
+          pairingSecret: String(body.pairingSecret || ""),
+          pairingCode: String(body.pairingCode || ""),
+          clientId: String(body.clientId || `ios_${crypto.randomBytes(4).toString("hex")}`),
+          clientName: String(body.clientName || "iPhone"),
+          publicKeyBase64: String(body.clientPublicKey || ""),
+          allowDevBypass: Boolean(this.opts.allowDevBypassPairing)
+        });
+        sendJson(res, 200, {
+          authToken: device.authToken,
+          hostId: this.security.identity.hostId,
+          hostName: this.security.identity.hostName,
+          spkiSha256: this.security.identity.spkiSha256,
+          hostX25519PubKey: this.security.identity.x25519PublicKeyBase64,
+          tailscaleHostname: this.discovery.detectTailscaleHostname() || "",
+          relayChannelId: this.security.identity.relayChannelId
+        });
+      } catch (err) {
+        sendJson(res, 401, {
+          error: "配对码无效或已过期，请在 Mac 菜单栏点击刷新后重试",
+          detail: err instanceof Error ? err.message : String(err)
+        });
+      }
       return;
     }
 
@@ -694,6 +814,7 @@ export class AgyBridgeServer {
 
     // Immediately load incremental desktop transcript.jsonl history when opening a desktop-synced conversation
     this.adapter.syncTranscriptForConversation(conversationId);
+    this.adapter.registerLiveStream(conversationId);
 
     const backlog = this.store.getEventsAfter(conversationId, afterSequence);
     let lastSent = afterSequence;
@@ -722,6 +843,7 @@ export class AgyBridgeServer {
     req.on("close", () => {
       clearInterval(heartbeat);
       unsubscribe();
+      this.adapter.unregisterLiveStream(conversationId);
     });
   }
 

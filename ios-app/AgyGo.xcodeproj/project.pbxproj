@@ -39,6 +39,7 @@
 		D4C49E9B42A95D8E9A1CF594 /* AgyE2EECrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AD23A333CD6850F3102CD33 /* AgyE2EECrypto.swift */; };
 		D5476805BA4FC4FBFE88E06B /* AgyAPIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 980AC32BCDD61DB79087404F /* AgyAPIClient.swift */; };
 		D5BF9036ACE268140348200E /* AgyGoLiveActivityExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 43358B88E1152954BBC6908C /* AgyGoLiveActivityExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		D89BCCE34FA562704F6FE63D /* QRCodeScannerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF186AD07B27C4BA305A0AEB /* QRCodeScannerSheet.swift */; };
 		D9333426A417A915C8995703 /* RootNavigationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7BB0D57A5CBDA9A5C4F3F19 /* RootNavigationView.swift */; };
 		E2F818331339F822009D8C5A /* AgyGoTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C413761197B963136C073EF4 /* AgyGoTests.swift */; };
 		E34DE2C1802254EA8478AAA4 /* AgyModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F62E9DB790B979C6F51746 /* AgyModels.swift */; };
@@ -103,7 +104,7 @@
 		09F6549FF5EF9AB6F588C226 /* ContextPickerSheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContextPickerSheets.swift; sourceTree = "<group>"; };
 		105599412B65C092FB52F455 /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
 		1439D89CA527A180D99C5472 /* ArtifactsAndAgentsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArtifactsAndAgentsView.swift; sourceTree = "<group>"; };
-		1A0814FC7D5032957CDE21E9 /* AgyGoNotificationService.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = AgyGoNotificationService.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		1A0814FC7D5032957CDE21E9 /* AgyGoNotificationService.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = AgyGoNotificationService.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		1C94AFF0FEFB365E1674E42E /* AgyAppStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgyAppStore.swift; sourceTree = "<group>"; };
 		257DC188339C027574A368D5 /* WorkspaceSidebarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceSidebarView.swift; sourceTree = "<group>"; };
 		268B961496077F993E7C1AEE /* ChatCanvasView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatCanvasView.swift; sourceTree = "<group>"; };
@@ -113,19 +114,20 @@
 		3D6C86D9BED081CF3C72DDAA /* AgyLiveActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgyLiveActivityAttributes.swift; sourceTree = "<group>"; };
 		3EFCCEE715E91662E760814B /* AgyTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgyTheme.swift; sourceTree = "<group>"; };
 		3F078F3A5FC9CEF21E623F50 /* TailscaleKit.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = TailscaleKit.xcframework; path = Frameworks/TailscaleKit.xcframework; sourceTree = "<group>"; };
-		43358B88E1152954BBC6908C /* AgyGoLiveActivityExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = AgyGoLiveActivityExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
-		63D051BA78730E4908BE027F /* AgyGoTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AgyGoTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		43358B88E1152954BBC6908C /* AgyGoLiveActivityExtension.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = AgyGoLiveActivityExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		63D051BA78730E4908BE027F /* AgyGoTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = AgyGoTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		64926CFD7301F4B9B7E3CCFE /* StreamingMarkdownView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamingMarkdownView.swift; sourceTree = "<group>"; };
 		6AD23A333CD6850F3102CD33 /* AgyE2EECrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgyE2EECrypto.swift; sourceTree = "<group>"; };
 		77F9D2FA56BE5F08407D1D2A /* VariableBlurView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VariableBlurView.swift; sourceTree = "<group>"; };
 		7F5059778D792B65D077B8D5 /* EmbeddedTailscaleManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddedTailscaleManager.swift; sourceTree = "<group>"; };
 		825E861EAA54E8C57E482CC2 /* FilePreviewSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilePreviewSheet.swift; sourceTree = "<group>"; };
 		87D5BFF0B6AD1BA52865CD1F /* ApprovalAndQuestionViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalAndQuestionViews.swift; sourceTree = "<group>"; };
-		898FAB1D28C4CACDD0D6044E /* Agy Go.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Agy Go.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		898FAB1D28C4CACDD0D6044E /* AgyGo.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = AgyGo.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		980AC32BCDD61DB79087404F /* AgyAPIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgyAPIClient.swift; sourceTree = "<group>"; };
 		9DF26B567B20C9DD985EE9C9 /* AuxWorkbenchSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuxWorkbenchSheet.swift; sourceTree = "<group>"; };
 		A0D298907A61AA9CBF4C3356 /* FileBrowserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileBrowserView.swift; sourceTree = "<group>"; };
 		A417AC796D65EA4DAF348FAD /* LocalEventStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalEventStore.swift; sourceTree = "<group>"; };
+		AF186AD07B27C4BA305A0AEB /* QRCodeScannerSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRCodeScannerSheet.swift; sourceTree = "<group>"; };
 		B096BFB0DD6CADE6DE0DAF69 /* AgyAppIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgyAppIntents.swift; sourceTree = "<group>"; };
 		B118BC00C6DDA0158953F594 /* DiffReviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiffReviewView.swift; sourceTree = "<group>"; };
 		BA88CE7590FDA19231B43CBF /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
@@ -207,7 +209,7 @@
 		56C54EB12B6348BFFC432C76 /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				898FAB1D28C4CACDD0D6044E /* Agy Go.app */,
+				898FAB1D28C4CACDD0D6044E /* AgyGo.app */,
 				43358B88E1152954BBC6908C /* AgyGoLiveActivityExtension.appex */,
 				1A0814FC7D5032957CDE21E9 /* AgyGoNotificationService.appex */,
 				63D051BA78730E4908BE027F /* AgyGoTests.xctest */,
@@ -236,6 +238,7 @@
 			isa = PBXGroup;
 			children = (
 				DD44238DE13029268A950B4D /* PairingSheetView.swift */,
+				AF186AD07B27C4BA305A0AEB /* QRCodeScannerSheet.swift */,
 			);
 			path = Pairing;
 			sourceTree = "<group>";
@@ -421,7 +424,7 @@
 			packageProductDependencies = (
 			);
 			productName = AgyGo;
-			productReference = 898FAB1D28C4CACDD0D6044E /* Agy Go.app */;
+			productReference = 898FAB1D28C4CACDD0D6044E /* AgyGo.app */;
 			productType = "com.apple.product-type.application";
 		};
 		EA68C3DBE8263FFAEB5DC27F /* AgyGoLiveActivityExtension */ = {
@@ -451,15 +454,19 @@
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					6652F3CCC2CFDE0021F72356 = {
+						DevelopmentTeam = "";
 						ProvisioningStyle = Automatic;
 					};
 					6DC9DFE1A72BCC1B45A2992A = {
+						DevelopmentTeam = "";
 						ProvisioningStyle = Automatic;
 					};
 					B6695B149DC2EE3C37FFA5CA = {
+						DevelopmentTeam = "";
 						ProvisioningStyle = Automatic;
 					};
 					EA68C3DBE8263FFAEB5DC27F = {
+						DevelopmentTeam = "";
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -524,6 +531,7 @@
 				BE92E10E32DE15DFC2ABC40A /* LocalEventStore.swift in Sources */,
 				9AB36778E945E37B7BA50DC8 /* MultipathTransport.swift in Sources */,
 				FEA130C0007ADFA9C2BFA5E6 /* PairingSheetView.swift in Sources */,
+				D89BCCE34FA562704F6FE63D /* QRCodeScannerSheet.swift in Sources */,
 				D9333426A417A915C8995703 /* RootNavigationView.swift in Sources */,
 				7BA92F9CE984211C3FAB32A5 /* StreamingMarkdownView.swift in Sources */,
 				AD2D8A7BBFC10ADC7D3AC872 /* ToolAndThinkingViews.swift in Sources */,
@@ -642,7 +650,6 @@
 		208C7334BAFC8687DAD57CF8 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				DEVELOPMENT_TEAM = RZD9M68FZ9;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Extensions/LiveActivityWidget/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -664,17 +671,13 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				DEVELOPMENT_TEAM = RZD9M68FZ9;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
 					"\"Frameworks\"",
 				);
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = AgyGo/Info.plist;
-				LD_RUNPATH_SEARCH_PATHS = (
-					"$(inherited)",
-					"@executable_path/Frameworks",
-				);
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = com.agygo.remote;
 				PRODUCT_NAME = "Agy Go";
 				SDKROOT = iphoneos;
@@ -686,7 +689,6 @@
 		44BFDC14617D08C1E0CF7C53 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				DEVELOPMENT_TEAM = RZD9M68FZ9;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Extensions/NotificationService/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -705,7 +707,6 @@
 		676EC7B407058FD096DA6BF2 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				DEVELOPMENT_TEAM = RZD9M68FZ9;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Extensions/NotificationService/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -727,17 +728,13 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				DEVELOPMENT_TEAM = RZD9M68FZ9;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
 					"\"Frameworks\"",
 				);
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = AgyGo/Info.plist;
-				LD_RUNPATH_SEARCH_PATHS = (
-					"$(inherited)",
-					"@executable_path/Frameworks",
-				);
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = com.agygo.remote;
 				PRODUCT_NAME = "Agy Go";
 				SDKROOT = iphoneos;
@@ -750,7 +747,6 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
-				DEVELOPMENT_TEAM = RZD9M68FZ9;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -833,7 +829,6 @@
 		C817BCBA6658005ACDD10B3B /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				DEVELOPMENT_TEAM = RZD9M68FZ9;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Extensions/LiveActivityWidget/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -853,7 +848,6 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
-				DEVELOPMENT_TEAM = RZD9M68FZ9;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
