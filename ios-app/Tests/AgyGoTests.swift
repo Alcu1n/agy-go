@@ -814,4 +814,28 @@ final class AgyGoTests: XCTestCase {
             }
         }
     }
+
+    func testSidebarCollapsedFoldersStayCollapsedAcrossWorkspaceSnapshots() async {
+        await MainActor.run {
+            let store = AgyAppStore()
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let projects = [
+                ProjectItem(id: "p1", name: "Agy Go", rootPath: "/tmp/p1", gitBranch: "main", dirtyFileCount: 0, lastActiveMs: nowMs),
+                ProjectItem(id: "p2", name: "Tests", rootPath: "/tmp/p2", gitBranch: "main", dirtyFileCount: 0, lastActiveMs: nowMs)
+            ]
+
+            // First bootstrap expands default folders once
+            store.applyProjectsList(projects, hostId: "host-1")
+            XCTAssertEqual(store.expandedProjectIds, ["p1", "p2"])
+
+            // User manually collapses all folders
+            store.toggleProjectExpanded("p1")
+            store.toggleProjectExpanded("p2")
+            XCTAssertTrue(store.expandedProjectIds.isEmpty)
+
+            // Subsequent SSE workspace snapshots / reconnect refreshes for the same host MUST NOT re-expand
+            store.applyProjectsList(projects, hostId: "host-1")
+            XCTAssertTrue(store.expandedProjectIds.isEmpty)
+        }
+    }
 }

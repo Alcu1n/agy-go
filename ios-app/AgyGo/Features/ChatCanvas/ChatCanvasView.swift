@@ -332,35 +332,12 @@ public struct ChatCanvasView: View {
                     Circle()
                         .fill(trackStatusColor)
                         .frame(width: 6, height: 6)
-                    if let projectName = store.activeProject?.name {
-                        Text(projectName)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(AgyTheme.subtleText)
-                            .lineLimit(1)
-                        Text("·")
-                            .font(.caption2)
-                            .foregroundStyle(AgyTheme.subtleText.opacity(0.6))
-                    }
                     Text(transportStatusLabel)
                         .font(AgyTheme.monoSmall)
                         .monospacedDigit()
                         .foregroundStyle(AgyTheme.subtleText)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
-                    if store.activeConversation?.desktopRelayActive == true {
-                        Text("· 原位直连")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(AgyTheme.success)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    } else if let src = store.activeConversation?.source,
-                              src == "desktop_mirror" || src == "conversation_service" {
-                        Text("· 桌面同步")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(AgyTheme.subtleText)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
                 }
             }
 

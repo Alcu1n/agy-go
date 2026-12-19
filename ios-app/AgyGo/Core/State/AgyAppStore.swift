@@ -444,6 +444,7 @@ public final class AgyAppStore {
     public var composerText: String = ""
     public var pendingOutboxCount: Int = 0
     public var expandedProjectIds: Set<String> = []
+    private var initializedProjectExpansionHostId: String?
 
     // Aux Workbench State
     public var isShowingAuxSheet = false
@@ -532,12 +533,32 @@ public final class AgyAppStore {
     }
 
     public func toggleProjectExpanded(_ projectId: String) {
+        if initializedProjectExpansionHostId == nil {
+            initializedProjectExpansionHostId = activeHost?.hostId ?? "__user__"
+        }
         if expandedProjectIds.contains(projectId) {
             expandedProjectIds.remove(projectId)
         } else {
             expandedProjectIds.insert(projectId)
         }
         AgyHaptics.selection()
+    }
+
+    internal func applyProjectsList(_ incoming: [ProjectItem], hostId: String) {
+        self.projects = incoming
+        if activeProjectId == nil {
+            activeProjectId = incoming.first?.id
+        }
+        // Only apply default expansion once per host bootstrap. Never re-expand when the user
+        // intentionally collapses all folders (`expandedProjectIds.isEmpty`).
+        if initializedProjectExpansionHostId != hostId, !incoming.isEmpty {
+            initializedProjectExpansionHostId = hostId
+            if expandedProjectIds.isEmpty {
+                for p in incoming.prefix(3) {
+                    expandedProjectIds.insert(p.id)
+                }
+            }
+        }
     }
 
     public var filteredConversations: [ConversationItem] {
@@ -791,6 +812,8 @@ public final class AgyAppStore {
                 eventStreamTask?.cancel()
                 workspaceStreamTask?.cancel()
                 projects = []
+                expandedProjectIds = []
+                initializedProjectExpansionHostId = nil
                 conversations = []
                 turns = []
                 accountQuota = nil
@@ -851,15 +874,7 @@ public final class AgyAppStore {
             async let quotaTask: Void = refreshAccountQuota(force: true)
 
             let projResp = try await projFetch
-            self.projects = projResp.projects
-            if activeProjectId == nil {
-                activeProjectId = projResp.projects.first?.id
-            }
-            if expandedProjectIds.isEmpty {
-                for p in projResp.projects.prefix(3) {
-                    expandedProjectIds.insert(p.id)
-                }
-            }
+            applyProjectsList(projResp.projects, hostId: host.hostId)
 
             await convsTask
 
@@ -867,7 +882,7 @@ public final class AgyAppStore {
             startWorkspaceSubscription()
 
             if let targetConv = activeConversationId ?? activeDesktopConversationId ?? conversations.first?.id {
-                await selectConversation(targetConv, startStream: true)
+                await selectConversation(targetConv, startStream: true, expandProject: false)
             }
 
             // Finish secondary workspace metadata and outbox without blocking chat canvas display
@@ -982,14 +997,9 @@ public final class AgyAppStore {
         }
     }
 
-    private func applyWorkspaceSnapshot(_ snap: WorkspaceSnapshotPayload, hostId: String) async {
+    internal func applyWorkspaceSnapshot(_ snap: WorkspaceSnapshotPayload, hostId: String) async {
         if !snap.projects.isEmpty {
-            self.projects = snap.projects
-            if self.expandedProjectIds.isEmpty {
-                for p in snap.projects.prefix(3) {
-                    self.expandedProjectIds.insert(p.id)
-                }
-            }
+            applyProjectsList(snap.projects, hostId: hostId)
         }
         self.conversations = snap.conversations
         self.activeDesktopConversationId = snap.activeDesktopConversationId
@@ -1215,7 +1225,7 @@ public final class AgyAppStore {
         }
     }
 
-    public func selectConversation(_ conversationId: String, startStream: Bool = true) async {
+    public func selectConversation(_ conversationId: String, startStream: Bool = true, expandProject: Bool = false) async {
         selectionGeneration &+= 1
         let expectedGen = selectionGeneration
 
@@ -1224,7 +1234,9 @@ public final class AgyAppStore {
 
         if let conv = conversations.first(where: { $0.id == conversationId }) {
             activeProjectId = conv.projectId
-            expandedProjectIds.insert(conv.projectId)
+            if expandProject {
+                expandedProjectIds.insert(conv.projectId)
+            }
             selectedModel = conv.model
             selectedEffort = conv.effort
             activeRunState = conv.runState
