@@ -1706,6 +1706,7 @@ public final class AgyAppStore {
         struct SendResp: Decodable {
             let accepted: Bool
             let redirectedConversationId: String?
+            let autoHandedOff: Bool?
         }
 
         for draft in drafts {
@@ -1741,12 +1742,34 @@ public final class AgyAppStore {
                     session: session
                 )
                 await localStore.removeOutbox(clientMsgId: draft.clientMsgId)
-                if let idx = turns.firstIndex(where: { $0.id == draft.clientMsgId }) {
-                    turns[idx].isPendingOutbox = false
-                }
                 if let redirected = resp.redirectedConversationId, !redirected.isEmpty, redirected != draft.conversationId {
+                    // Clean up the optimistic draft bubble & running state on the source conversation
+                    // before seamlessly following the live Desktop-synced continuation session.
+                    if activeConversationId == draft.conversationId {
+                        turns.removeAll { $0.id == draft.clientMsgId }
+                    }
+                    snapshotCacheByConv.removeValue(forKey: draft.conversationId)
+                    if let srcIdx = conversations.firstIndex(where: { $0.id == draft.conversationId }) {
+                        conversations[srcIdx].runState = .idle
+                    }
+                    lastLocalPromptSentAt = Date()
                     await refreshConversations()
                     await selectConversation(redirected, startStream: true)
+                    if activeRunState == .idle {
+                        activeRunState = .running
+                        activeRunStartedAt = activeRunStartedAt ?? Date()
+                    }
+                    if resp.autoHandedOff == true {
+                        activeFocusText = "已实时同步至桌面端继续执行..."
+                    }
+                    if !draft.attachments.isEmpty {
+                        if let uIdx = turns.lastIndex(where: { $0.role == .user }), turns[uIdx].localPreviewImages.isEmpty {
+                            turns[uIdx].localPreviewImages = draft.attachments
+                        }
+                    }
+                    AgyHaptics.lightTap()
+                } else if let idx = turns.firstIndex(where: { $0.id == draft.clientMsgId }) {
+                    turns[idx].isPendingOutbox = false
                 }
             } catch {
                 bannerError = "离线队列待重试：\(error.localizedDescription)"

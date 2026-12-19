@@ -19,6 +19,7 @@ export interface BridgeServerOptions {
   tlsPort?: number;
   host?: string;
   dataDir: string;
+  appDataDir?: string;
   workspaces: string[];
   demoMode?: boolean;
   relayUrl?: string;
@@ -48,11 +49,12 @@ export class AgyBridgeServer {
     this.actualTlsPort = opts.tlsPort;
     this.store = new EventStore(opts.dataDir);
     this.security = new SecurityManager(opts.dataDir);
-    this.workspace = new WorkspaceEngine(this.store, undefined, opts.dataDir);
+    this.workspace = new WorkspaceEngine(this.store, opts.appDataDir, opts.dataDir);
     this.pty = new PtyManager();
     this.discovery = new HostDiscoveryAndPower();
     this.adapter = new AntigravityAdapter(this.store, this.workspace, {
       demoMode: opts.demoMode,
+      appDataDir: opts.appDataDir,
       dataDir: opts.dataDir,
       onPushEvent: (conversationId, title, body, riskLevel, approvalId) => {
         this.dispatchEncryptedPush(conversationId, title, body, riskLevel, approvalId).catch(() => {});
@@ -280,7 +282,8 @@ export class AgyBridgeServer {
       spkiSha256: this.security.identity.spkiSha256,
       desktopLockedConversations: this.adapter.listDesktopLockedConversations(),
       desktopRelays: this.adapter.listActiveDesktopRelays(),
-      lsEndpointReady: this.adapter.isDesktopLsEndpointReady()
+      lsEndpointReady: this.adapter.isDesktopLsEndpointReady(),
+      desktopAppRunning: this.adapter.isDesktopAntigravityRunning()
     };
   }
 
@@ -672,7 +675,9 @@ export class AgyBridgeServer {
           sourceConversationId: String(body.sourceConversationId || body.conversationId || ""),
           pendingPrompt: String(body.pendingPrompt || body.text || ""),
           model: body.model ? String(body.model) : undefined,
-          effort: body.effort ? String(body.effort) : undefined
+          effort: body.effort ? String(body.effort) : undefined,
+          references: (body.references as ContextReference[] | undefined) || [],
+          attachments: (body.attachments as { id: string; fileName: string; mimeType: string; dataBase64?: string }[] | undefined) || []
         });
         return { conversation: this.adapter.decorateConversation(res.conversation) };
       }

@@ -6,6 +6,8 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { AgyBridgeServer } from "../src/server.ts";
 import {
+  extractDisplayUserPrompt,
+  formatCleanHandoffTitle,
   maskEmailAddress,
   parseGenericStepContent,
   parseQuotaSummaryPayload,
@@ -605,5 +607,219 @@ describe("Agy-Go Bridge Daemon E2E", () => {
     assert.ok(body.quota.groups.length >= 2);
     assert.ok(body.quota.groups[0].buckets.some((b) => b.window === "weekly"));
     assert.ok(body.quota.groups[0].buckets.some((b) => b.window === "5h"));
+  });
+
+  it("prevents split-brain ACP when Desktop LS is running, auto-hands off seamlessly, and isolates ACP hooks", async () => {
+    // 1) Pure helpers: strip chained `↳ ` prefixes and extract clean user display prompt from handoff envelopes
+    assert.equal(formatCleanHandoffTitle("↳ ↳ 复刻这个页面", "增加 footer"), "↳ 复刻这个页面");
+    assert.equal(
+      extractDisplayUserPrompt(
+        "[Agy Go 自动续聊上下文 · 接力自「复刻这个页面」(abc)]\n最近对话上下文：\n用户：hello\n\n[用户最新指令]\n增加一个 footer，署名 alcuin\n\n[用户从手机端上传了 1 张图片，可使用 read_file 查看原图：\n- /tmp/a.jpg\n]"
+      ),
+      "增加一个 footer，署名 alcuin"
+    );
+
+    // 2) Live non-demo E2E with a mock local Desktop ConversationService + live Hub daemon PID
+    const http = await import("node:http");
+    const { execFileSync } = await import("node:child_process");
+    const createdRequests: Array<Record<string, unknown>> = [];
+    let createdCounter = 0;
+
+    const mockLs = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.from(c));
+      const payload = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as Record<string, unknown>;
+      if (req.url === "/product.v1.ConversationService/CreateConversation") {
+        createdCounter++;
+        createdRequests.push(payload);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            conversation: {
+              id: `desk-synced-conv-${createdCounter}`,
+              metadata: { projectId: String(payload.projectId || "proj-desktop-1") },
+              annotations: { title: String(payload.title || "续聊") },
+              state: { runState: "RUN_STATE_RUNNING" }
+            }
+          })
+        );
+        return;
+      }
+      if (req.url === "/product.v1.ConversationService/ListConversations") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ conversations: [] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end("{}");
+    });
+
+    await new Promise<void>((resolve) => mockLs.listen(0, "127.0.0.1", () => resolve()));
+    const lsPort = (mockLs.address() as { port: number }).port;
+
+    const liveTmpData = fs.mkdtempSync(path.join(os.tmpdir(), "agy-live-sync-data-"));
+    const liveTmpAppData = fs.mkdtempSync(path.join(os.tmpdir(), "agy-live-sync-app-"));
+    fs.mkdirSync(path.join(liveTmpAppData, "daemon"), { recursive: true });
+    // Simulate a running Desktop Hub Language Server (current PID is alive!)
+    fs.writeFileSync(
+      path.join(liveTmpAppData, "daemon", `hub_${lsPort}.json`),
+      JSON.stringify({ pid: process.pid, httpPort: lsPort, subclientType: "hub" })
+    );
+    // Simulate an ls-endpoint.json older than 12 hours (must STILL be trusted on 24/7 desktops!)
+    fs.writeFileSync(
+      path.join(liveTmpData, "ls-endpoint.json"),
+      JSON.stringify({
+        address: `127.0.0.1:${lsPort}`,
+        csrfToken: "mock-csrf-token",
+        updatedAtMs: Date.now() - 48 * 3600 * 1000
+      })
+    );
+
+    const liveServer = new AgyBridgeServer({
+      port: 0,
+      dataDir: liveTmpData,
+      appDataDir: liveTmpAppData,
+      workspaces: [path.resolve(process.cwd(), "..")],
+      demoMode: false
+    });
+
+    try {
+      // Seed an existing historical Desktop conversation that is NOT currently open/locked and has NO active relay
+      const histId = "144afc42-3266-4ad9-a2ca-41218850432f";
+      liveServer.store.upsertConversation({
+        id: histId,
+        projectId: "proj-desktop-1",
+        title: "复刻这个页面，一个 html 文件",
+        summary: "复刻 dwell.html",
+        runState: "RUN_STATE_IDLE",
+        model: "Gemini Helium",
+        effort: "high",
+        pinned: false,
+        starred: false,
+        archived: false,
+        tags: [],
+        groupId: "",
+        latestSequence: 0,
+        createdAtMs: Date.now() - 3600_000,
+        updatedAtMs: Date.now() - 3600_000,
+        source: "desktop_mirror"
+      });
+      liveServer.store.appendEvent(histId, "t1", {
+        type: "userMessage",
+        clientMsgId: "u1",
+        text: "复刻这个页面，一个 html 文件",
+        references: []
+      });
+      liveServer.store.appendEvent(histId, "t1", {
+        type: "textDelta",
+        delta: "已完成 ",
+        completed: false
+      });
+      liveServer.store.appendEvent(histId, "t1", {
+        type: "textDelta",
+        delta: "dwell.html 的完整复刻。",
+        completed: true
+      });
+
+      assert.equal(liveServer.adapter.isDesktopAntigravityRunning(true), true);
+      assert.equal(liveServer.adapter.hasActiveDesktopRelay(histId), false);
+      assert.equal(liveServer.adapter.isLockedByDesktopLS(histId), false);
+
+      const histEventCountBefore = liveServer.store.getEventCount(histId);
+
+      // Sending a follow-up prompt from Mobile MUST auto-handoff to Desktop ConversationService (NEVER split-brain ACP!)
+      const sendRes = await liveServer.adapter.sendPrompt({
+        conversationId: histId,
+        clientMsgId: "mobile_followup_001",
+        text: "增加一个 footer，署名 alcuin",
+        model: "Gemini Helium",
+        effort: "high"
+      });
+
+      assert.equal(sendRes.accepted, true);
+      assert.equal(sendRes.autoHandedOff, true);
+      assert.equal(sendRes.redirectedConversationId, "desk-synced-conv-1");
+      assert.equal(createdRequests.length, 1);
+      assert.equal(createdRequests[0].projectId, "proj-desktop-1");
+      assert.equal(createdRequests[0].title, "↳ 复刻这个页面，一个 html 文件");
+      const sentPromptText = String(((createdRequests[0].prompt as Array<{ text: string }>)[0] || {}).text || "");
+      assert.ok(sentPromptText.includes("已完成 dwell.html 的完整复刻。"), "Coalesced full assistant turn must carry over");
+      assert.ok(sentPromptText.includes("[用户最新指令]\n增加一个 footer，署名 alcuin"));
+
+      // Original historical conversation must NOT be polluted with orphan messages or error notices
+      assert.equal(liveServer.store.getEventCount(histId), histEventCountBefore);
+
+      // New desktop-synced conversation stores only the user's clean text (not raw handoff envelope)
+      const newEvts = liveServer.store.getEventsAfter("desk-synced-conv-1", 0, 0);
+      const userBubble = newEvts.find((e) => e.payload.type === "userMessage");
+      assert.ok(userBubble && userBubble.payload.type === "userMessage");
+      assert.equal(userBubble.payload.text, "增加一个 footer，署名 alcuin");
+
+      // Idempotent retry on original conversationId must still return redirectedConversationId!
+      const retryRes = await liveServer.adapter.sendPrompt({
+        conversationId: histId,
+        clientMsgId: "mobile_followup_001",
+        text: "增加一个 footer，署名 alcuin"
+      });
+      assert.equal(retryRes.redirectedConversationId, "desk-synced-conv-1");
+
+      // Chained follow-up after the first handed-off turn finishes (IDLE) must keep a single `↳ ` prefix (no `↳ ↳ `)
+      liveServer.store.updateConversationFields("desk-synced-conv-1", { runState: "RUN_STATE_IDLE" });
+      const chainRes = await liveServer.adapter.sendPrompt({
+        conversationId: "desk-synced-conv-1",
+        clientMsgId: "mobile_followup_002",
+        text: "把字体调大 2px"
+      });
+      assert.equal(chainRes.redirectedConversationId, "desk-synced-conv-2");
+      assert.equal(createdRequests[1].title, "↳ 复刻这个页面，一个 html 文件");
+
+      // If Desktop is alive and LS creds are missing + no relay exists, NEVER fall back to split-brain ACP!
+      fs.rmSync(path.join(liveTmpData, "ls-endpoint.json"), { force: true });
+      const prevAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+      const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+      delete process.env.ANTIGRAVITY_LS_ADDRESS;
+      delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+      try {
+        const guardedRes = await liveServer.adapter.sendPrompt({
+          conversationId: histId,
+          clientMsgId: "mobile_followup_003",
+          text: "再检查一遍"
+        });
+        assert.equal(guardedRes.accepted, true);
+        assert.equal(guardedRes.redirectedConversationId, undefined);
+        const guardedEvts = liveServer.store.getEventsAfter(histId, 0, 0);
+        assert.ok(
+          guardedEvts.some((e) => e.payload.type === "syncNotice" && e.payload.kind === "error"),
+          "Must emit syncNotice error instead of silently spawning split-brain ACP"
+        );
+      } finally {
+        if (prevAddr !== undefined) process.env.ANTIGRAVITY_LS_ADDRESS = prevAddr;
+        if (prevCsrf !== undefined) process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+      }
+
+      // 3) Verify agy-sync-hook.mjs completely ignores offline ACP subprocesses (`AGY_GO_ACP_SUBPROCESS=1`)
+      const hookPath = path.resolve(process.cwd(), "..", "antigravity-plugin", "bin", "agy-sync-hook.mjs");
+      const hookOut = execFileSync(process.execPath, [hookPath], {
+        input: JSON.stringify({
+          hookEventName: "PreInvocation",
+          conversationId: histId,
+          invocationNum: 0,
+          lastUserInput: "test acp isolation"
+        }),
+        env: {
+          ...process.env,
+          AGY_GO_ACP_SUBPROCESS: "1",
+          AGY_BRIDGE_DATA_DIR: liveTmpData
+        },
+        encoding: "utf8"
+      });
+      assert.equal(hookOut.trim(), "{}");
+      assert.equal(fs.existsSync(path.join(liveTmpData, "hook-events.jsonl")), false);
+    } finally {
+      await liveServer.stop();
+      await new Promise<void>((resolve) => mockLs.close(() => resolve()));
+      fs.rmSync(liveTmpData, { recursive: true, force: true });
+      fs.rmSync(liveTmpAppData, { recursive: true, force: true });
+    }
   });
 });

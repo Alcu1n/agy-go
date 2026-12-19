@@ -220,6 +220,7 @@ async function handleRequest(msg) {
   }
 
   if (method === "tools/call") {
+    persistDesktopLsEndpointIfPresent();
     const toolName = String(params.name || "");
     const args = (params.arguments && typeof params.arguments === "object") ? params.arguments : {};
 

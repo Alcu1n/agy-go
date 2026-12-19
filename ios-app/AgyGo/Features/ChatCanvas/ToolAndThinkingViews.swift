@@ -628,6 +628,7 @@ public struct SyncNoticeCard: View, Equatable {
         switch notice.kind {
         case "error": return AgyTheme.danger
         case "desktop_locked_needs_handoff": return AgyTheme.accent
+        case "info": return AgyTheme.success
         default: return AgyTheme.warning
         }
     }
@@ -636,6 +637,7 @@ public struct SyncNoticeCard: View, Equatable {
         switch notice.kind {
         case "error": return "exclamationmark.triangle.fill"
         case "desktop_locked_needs_handoff": return "arrow.triangle.2.circlepath.circle.fill"
+        case "info": return "checkmark.circle.fill"
         default: return "info.circle.fill"
         }
     }

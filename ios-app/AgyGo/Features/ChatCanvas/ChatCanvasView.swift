@@ -353,6 +353,13 @@ public struct ChatCanvasView: View {
                             .foregroundStyle(AgyTheme.success)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
+                    } else if let src = store.activeConversation?.source,
+                              src == "desktop_mirror" || src == "conversation_service" {
+                        Text("· 桌面同步")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(AgyTheme.subtleText)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
             }

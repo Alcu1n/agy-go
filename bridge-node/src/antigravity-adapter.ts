@@ -156,6 +156,8 @@ export class AntigravityAdapter {
   private appDataDebounce: NodeJS.Timeout | null = null;
   private cachedLockedConvs: Array<{ conversationId: string; title: string; projectId: string; updatedAtMs: number }> = [];
   private cachedLockedAtMs = 0;
+  private cachedDesktopHubRunning = false;
+  private cachedDesktopHubCheckedAtMs = 0;
   private resolvedAgyBin: string | null = null;
   private lsEndpointHealthy = false;
   private lsEndpointFailureCount = 0;
@@ -202,32 +204,109 @@ export class AntigravityAdapter {
   }
 
   private getDesktopLsCredentials(): { address: string; csrfToken: string } | null {
+    if (this.demoMode) return null;
+    // Prefer dynamically refreshed disk credentials (`ls-endpoint.json`) so restarting Desktop Antigravity
+    // updates credentials live even if Bridge inherited a stale shell env var.
+    try {
+      if (fs.existsSync(this.lsEndpointFilePath)) {
+        const parsed = JSON.parse(fs.readFileSync(this.lsEndpointFilePath, "utf8")) as {
+          address?: string;
+          csrfToken?: string;
+          updatedAtMs?: number;
+        };
+        // Trust persisted credentials until invalidated by an actual 401/403 or repeated connection failure,
+        // so 24/7 desktop machines never lose mobile sync after 12 idle hours.
+        if (parsed.address && parsed.csrfToken && validateLoopbackOrigin(parsed.address)) {
+          return { address: parsed.address, csrfToken: parsed.csrfToken };
+        }
+      }
+    } catch {
+      // ignore
+    }
     if (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN) {
       return {
         address: process.env.ANTIGRAVITY_LS_ADDRESS,
         csrfToken: process.env.ANTIGRAVITY_CSRF_TOKEN
       };
     }
-    if (this.demoMode) return null;
-    try {
-      if (!fs.existsSync(this.lsEndpointFilePath)) return null;
-      const parsed = JSON.parse(fs.readFileSync(this.lsEndpointFilePath, "utf8")) as {
-        address?: string;
-        csrfToken?: string;
-        updatedAtMs?: number;
-      };
-      // Only trust fresh credentials written within the last 12 hours
-      if (parsed.address && parsed.csrfToken && (Date.now() - (parsed.updatedAtMs || 0)) < 12 * 3600 * 1000) {
-        return { address: parsed.address, csrfToken: parsed.csrfToken };
-      }
-    } catch {
-      // ignore
-    }
     return null;
   }
 
   public hasDesktopLS(): boolean {
     return this.getDesktopLsCredentials() !== null;
+  }
+
+  /**
+   * Authoritative check for whether Desktop Antigravity's main Hub Language Server is currently running.
+   * Unlike `isLockedByDesktopLS(convId)` (which only sees open/locked individual tabs), this checks:
+   *   1) Live verified Desktop ConversationService endpoint (`lsEndpointHealthy`)
+   *   2) Live Desktop Hub daemon PID in `~/.gemini/antigravity/daemon/hub_*.json` (`process.kill(pid, 0)`)
+   *   3) Any active Desktop MCP App relay or Desktop-locked conversation
+   * Prevents split-brain writes from spawning standalone `agy acp` while Desktop is alive.
+   */
+  public isDesktopAntigravityRunning(forceRefresh = false): boolean {
+    if (this.demoMode) return false;
+    if (this.lsEndpointHealthy && Boolean(this.getDesktopLsCredentials())) return true;
+    if (this.hasAnyActiveDesktopRelay()) return true;
+
+    const now = Date.now();
+    if (!forceRefresh && (now - this.cachedDesktopHubCheckedAtMs) < 1000) {
+      if (this.cachedDesktopHubRunning) return true;
+    } else {
+      this.cachedDesktopHubCheckedAtMs = now;
+      this.cachedDesktopHubRunning = this.hasLiveDesktopHubDaemon();
+      if (this.cachedDesktopHubRunning) return true;
+    }
+
+    return this.listDesktopLockedConversations(forceRefresh).length > 0;
+  }
+
+  private hasLiveDesktopHubDaemon(): boolean {
+    const daemonDir = path.join(this.appDataDir, "daemon");
+    try {
+      if (!fs.existsSync(daemonDir)) return false;
+      const files = fs.readdirSync(daemonDir).filter((f) => f.startsWith("hub_") && f.endsWith(".json"));
+      for (const file of files) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(path.join(daemonDir, file), "utf8")) as {
+            pid?: unknown;
+            subclientType?: unknown;
+          };
+          const pid = Number(parsed.pid);
+          if (!Number.isInteger(pid) || pid <= 0) continue;
+          if (parsed.subclientType && String(parsed.subclientType).toLowerCase() !== "hub") continue;
+          process.kill(pid, 0);
+          return true;
+        } catch (err) {
+          // EPERM means the PID exists under another user/context; ESRCH means dead.
+          if (err && typeof err === "object" && (err as { code?: string }).code === "EPERM") {
+            return true;
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+
+  private invalidateDesktopRelaysForConversation(conversationId: string): void {
+    let removed = false;
+    for (const [id, relay] of this.desktopRelays.entries()) {
+      if (relay.conversationId === conversationId) {
+        if (relay.waiter) {
+          try { relay.waiter(null); } catch { /* ignore */ }
+          relay.waiter = undefined;
+        }
+        this.desktopRelays.delete(id);
+        removed = true;
+      }
+    }
+    this.pendingRelayQueues.delete(conversationId);
+    if (removed) {
+      this.persistRelayStateSnapshot();
+      this.store.notifyWorkspaceChanged();
+    }
   }
 
   public getFocusText(conversationId: string): string {
@@ -923,8 +1002,9 @@ export class AntigravityAdapter {
     turnId: string,
     text: string,
     references: ContextReference[],
-    attachments: PersistedAttachment[] = []
-  ): Promise<void> {
+    attachments: PersistedAttachment[] = [],
+    opts: { timeoutMs?: number; suppressFailureNotice?: boolean } = {}
+  ): Promise<{ ok: boolean; error?: string }> {
     const refPrefix = references.length > 0
       ? `参考上下文：\n${references.map((r) => `- ${r.displayLabel} (${r.value})`).join("\n")}\n\n`
       : "";
@@ -939,11 +1019,12 @@ export class AntigravityAdapter {
       createdAtMs: Date.now()
     };
 
+    const timeoutMs = opts.timeoutMs ?? 9_000;
     const ackPromise = new Promise<{ ok: boolean; error?: string }>((resolve) => {
       const timer = setTimeout(() => {
         this.pendingRelayAcks.delete(commandId);
         resolve({ ok: false, error: "桌面端同步通道响应超时，正在回退检测状态" });
-      }, 9_000);
+      }, timeoutMs);
       this.pendingRelayAcks.set(commandId, { resolve, timer });
     });
 
@@ -968,20 +1049,23 @@ export class AntigravityAdapter {
     this.activeAbortControllers.delete(conv.id);
 
     if (!ack.ok) {
-      this.store.appendEvent(conv.id, turnId, {
-        type: "syncNotice",
-        kind: "desktop_locked_needs_handoff",
-        title: "桌面接力通道暂未响应",
-        message: ack.error || "可一键创建同项目接力会话继续执行，或在桌面端该窗口继续对话。",
-        pendingPrompt: text,
-        conversationId: conv.id
-      });
-      this.store.appendEvent(conv.id, turnId, {
-        type: "runStateChanged",
-        state: "RUN_STATE_IDLE",
-        focus: "等待同步恢复"
-      });
-      return;
+      this.invalidateDesktopRelaysForConversation(conv.id);
+      if (!opts.suppressFailureNotice) {
+        this.store.appendEvent(conv.id, turnId, {
+          type: "syncNotice",
+          kind: "desktop_locked_needs_handoff",
+          title: "桌面接力通道暂未响应",
+          message: ack.error || "可一键创建同项目接力会话继续执行，或在桌面端该窗口继续对话。",
+          pendingPrompt: text,
+          conversationId: conv.id
+        });
+        this.store.appendEvent(conv.id, turnId, {
+          type: "runStateChanged",
+          state: "RUN_STATE_IDLE",
+          focus: "等待同步恢复"
+        });
+      }
+      return ack;
     }
 
     this.focusTextByConv.set(conv.id, "桌面端 Antigravity 实时执行中...");
@@ -990,6 +1074,7 @@ export class AntigravityAdapter {
       state: "RUN_STATE_RUNNING",
       focus: "桌面端 Antigravity 实时执行中..."
     });
+    return ack;
   }
 
   /**
@@ -1001,7 +1086,9 @@ export class AntigravityAdapter {
     turnId: string,
     text: string,
     references: ContextReference[],
-    attachments: PersistedAttachment[] = []
+    attachments: PersistedAttachment[] = [],
+    model?: string,
+    effort?: string
   ): Promise<void> {
     const refPrefix = references.length > 0
       ? `参考上下文：\n${references.map((r) => `- ${r.displayLabel} (${r.value})`).join("\n")}\n\n`
@@ -1035,8 +1122,39 @@ export class AntigravityAdapter {
       this.removeHookMobilePrompt(conv.id, commandId);
       // If a relay mounted in the meantime, hand off to Tier 1 immediately!
       if (this.hasActiveDesktopRelay(conv.id)) {
-        await this.dispatchViaDesktopMcpRelay(conv, turnId, text, references, attachments);
-        return;
+        const relayRes = await this.dispatchViaDesktopMcpRelay(conv, turnId, text, references, attachments, {
+          timeoutMs: 4_000,
+          suppressFailureNotice: true
+        });
+        if (relayRes.ok) return;
+      }
+      // If Desktop LS is available, automatically hand off to a native Desktop synced conversation
+      if (this.isDesktopAntigravityRunning() && (this.getDesktopLsCredentials() || this.hasAnyActiveDesktopRelay())) {
+        try {
+          const handoff = await this.handoffLockedConversation({
+            sourceConversationId: conv.id,
+            pendingPrompt: text,
+            model,
+            effort,
+            references,
+            attachments
+          });
+          this.store.appendEvent(conv.id, turnId, {
+            type: "syncNotice",
+            kind: "info",
+            title: "已自动同步至桌面端续聊",
+            message: `原轮已结束，已自动携带上下文在桌面端新会话「${handoff.conversation.title}」继续执行。`,
+            conversationId: handoff.conversation.id
+          });
+          this.store.appendEvent(conv.id, turnId, {
+            type: "runStateChanged",
+            state: "RUN_STATE_IDLE",
+            focus: "已转桌面续聊"
+          });
+          return;
+        } catch {
+          // Fall through to notice below
+        }
       }
       this.store.appendEvent(conv.id, turnId, {
         type: "syncNotice",
@@ -1055,43 +1173,135 @@ export class AntigravityAdapter {
   }
 
   /**
-   * 1-tap Handoff for legacy locked-idle desktop conversations that have not mounted a live relay yet:
-   * creates a brand-new desktop-synced conversation in the same project carrying recent context summary
-   * and immediately dispatches the pending prompt so mobile users are NEVER dead-ended.
+   * Builds a high-fidelity, coalesced turn summary from the source conversation's full history
+   * (merging streaming `textDelta` chunks into complete turns and capturing touched files + transcript path)
+   * so Desktop Antigravity resumes with full context and zero mental burden.
+   */
+  private buildHandoffPromptPayload(params: {
+    sourceConv: Conversation | null;
+    sourceConversationId: string;
+    pendingPrompt: string;
+    references?: ContextReference[];
+  }): { fullPrompt: string; cleanDisplayPrompt: string; cleanSourceTitle: string } {
+    this.syncTranscriptForConversation(params.sourceConversationId);
+    const cleanSourceTitle = stripHandoffTitlePrefix(params.sourceConv?.title || params.sourceConversationId.slice(0, 8));
+    const refs = params.references || [];
+    const refPrefix = refs.length > 0
+      ? `参考上下文：\n${refs.map((r) => `- ${r.displayLabel} (${r.value})`).join("\n")}\n\n`
+      : "";
+    const userInstruction = params.pendingPrompt.trim();
+    const cleanDisplayPrompt = `${refPrefix}${userInstruction}`.trim();
+
+    const allEvents = this.store.getEventsAfter(params.sourceConversationId, 0, 0);
+    const turns: Array<{ role: "user" | "assistant"; text: string }> = [];
+    const touchedFiles = new Set<string>();
+
+    for (const e of allEvents) {
+      if (e.payload.type === "userMessage") {
+        const t = extractDisplayUserPrompt(e.payload.text).trim();
+        if (!t) continue;
+        turns.push({ role: "user", text: t });
+      } else if (e.payload.type === "textDelta") {
+        const d = e.payload.delta;
+        if (!d) continue;
+        const last = turns[turns.length - 1];
+        if (last && last.role === "assistant") {
+          last.text += d;
+        } else {
+          turns.push({ role: "assistant", text: d });
+        }
+      } else if (e.payload.type === "toolCall") {
+        const toolName = e.payload.toolCall.toolName;
+        if (toolName === "edit_file" || toolName === "write_file" || toolName === "read_file") {
+          const summary = e.payload.toolCall.summary.trim();
+          if (summary && summary.length <= 120) {
+            touchedFiles.add(summary);
+          }
+        }
+      }
+    }
+
+    const recentTurns = turns.slice(-6).map((t, idx, arr) => {
+      const isLastAssistant = t.role === "assistant" && idx === arr.length - 1;
+      const limit = isLastAssistant ? 900 : (t.role === "user" ? 320 : 480);
+      const compact = t.text.replace(/\s+\n/g, "\n").trim();
+      const body = compact.length > limit ? `${compact.slice(0, limit)}…` : compact;
+      return `${t.role === "user" ? "用户" : "助手"}：${body}`;
+    });
+
+    const transcriptPath = path.join(
+      this.appDataDir,
+      "brain",
+      params.sourceConversationId,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl"
+    );
+    const hasTranscriptOnDisk = !this.demoMode && fs.existsSync(transcriptPath);
+
+    const headerLines: string[] = [
+      `[Agy Go 自动续聊上下文 · 接力自「${cleanSourceTitle}」(${params.sourceConversationId})]`
+    ];
+    if (touchedFiles.size > 0) {
+      headerLines.push(`近期涉及文件：${Array.from(touchedFiles).slice(-8).join("、")}`);
+    }
+    if (hasTranscriptOnDisk) {
+      headerLines.push(`完整历史记录路径（如需更多细节可直接 read_file）：${transcriptPath}`);
+    }
+    if (recentTurns.length > 0) {
+      headerLines.push(`最近对话上下文：\n${recentTurns.join("\n\n")}`);
+    }
+
+    const fullPrompt = recentTurns.length > 0 || hasTranscriptOnDisk
+      ? `${headerLines.join("\n")}\n\n[用户最新指令]\n${cleanDisplayPrompt || "请查看我上传的图片并继续处理。"}`
+      : (cleanDisplayPrompt || "请查看我上传的图片并继续处理。");
+
+    return { fullPrompt, cleanDisplayPrompt, cleanSourceTitle };
+  }
+
+  /**
+   * Seamless Handoff to Native Desktop Sync:
+   * creates a native desktop-synced conversation inside the running Desktop Language Server
+   * in the exact same project folder carrying coalesced recent context, references, and image attachments,
+   * so Desktop & Mobile stay 100% live-synchronized with ZERO split-brain and ZERO user friction.
    */
   public async handoffLockedConversation(params: {
     sourceConversationId: string;
     pendingPrompt: string;
     model?: string;
     effort?: string;
+    references?: ContextReference[];
+    attachments?: MobileAttachmentInput[];
+    clientMsgId?: string;
   }): Promise<{ conversation: Conversation }> {
     const src = this.store.getConversation(params.sourceConversationId);
     const projectId = src?.projectId || this.store.listProjects()[0]?.id || "outside-of-project";
     const model = params.model || src?.model || this.store.getHostSettings().defaultModel;
     const effort = params.effort || src?.effort || this.store.getHostSettings().defaultEffort;
 
-    // Build compact context carry-over from last 4 turns of source conversation
-    const recentEvents = this.store.getEventsAfter(params.sourceConversationId, 0, 0);
-    const snippets: string[] = [];
-    for (const e of recentEvents.slice(-40)) {
-      if (e.payload.type === "userMessage" && e.payload.text.trim()) {
-        snippets.push(`用户：${e.payload.text.trim().slice(0, 200)}`);
-      } else if (e.payload.type === "textDelta" && e.payload.delta.trim()) {
-        snippets.push(`助手：${e.payload.delta.trim().slice(0, 260)}`);
-      }
-    }
-    const recentContext = snippets.slice(-6).join("\n");
-    const handoffPrompt = recentContext
-      ? `[接力自桌面会话「${src?.title || params.sourceConversationId.slice(0, 8)}」]\n最近上下文摘要：\n${recentContext}\n\n当前新指令：\n${params.pendingPrompt}`
-      : params.pendingPrompt;
+    const { fullPrompt, cleanDisplayPrompt, cleanSourceTitle } = this.buildHandoffPromptPayload({
+      sourceConv: src,
+      sourceConversationId: params.sourceConversationId,
+      pendingPrompt: params.pendingPrompt,
+      references: params.references
+    });
 
-    const baseTitle = src?.title ? `↳ ${src.title}`.slice(0, 36) : params.pendingPrompt.slice(0, 34);
+    const baseTitle = formatCleanHandoffTitle(src?.title, params.pendingPrompt);
     const created = await this.createDesktopSyncedConversation({
       projectId,
       title: baseTitle,
       model,
       effort,
-      initialPrompt: handoffPrompt
+      initialPrompt: fullPrompt,
+      displayPrompt: cleanDisplayPrompt || params.pendingPrompt,
+      clientMsgId: params.clientMsgId,
+      references: params.references,
+      attachments: params.attachments,
+      handoffNotice: {
+        sourceConversationId: params.sourceConversationId,
+        sourceTitle: cleanSourceTitle
+      },
+      allowOfflineAcpFallback: false
     });
     return { conversation: created };
   }
@@ -1268,7 +1478,8 @@ export class AntigravityAdapter {
 
     if (eventType === "PreInvocation") {
       const invNum = Number(evt.invocationNum || 0);
-      const userInput = extractUserRequestText(String(evt.lastUserInput || ""));
+      const rawUserInput = extractUserRequestText(String(evt.lastUserInput || ""));
+      const userInput = extractDisplayUserPrompt(rawUserInput);
       if (this.isCancelSuppressionActive(convId)) {
         const cancelAt = this.cancellingConvs.get(convId) || 0;
         // Brand-new desktop turn started after prior cancel -> clear stale suppression and resume normally
@@ -1278,8 +1489,11 @@ export class AntigravityAdapter {
           return;
         }
       }
-      if (invNum === 0 && userInput) {
-        if (!this.consumeRecentMobilePrompt(convId, userInput) && !this.hasRecentHookUserMsg(convId, userInput)) {
+      if (invNum === 0 && (userInput || rawUserInput)) {
+        const matchedMobile =
+          (rawUserInput && this.consumeRecentMobilePrompt(convId, rawUserInput)) ||
+          (userInput && this.consumeRecentMobilePrompt(convId, userInput));
+        if (!matchedMobile && userInput && !this.hasRecentHookUserMsg(convId, userInput)) {
           this.recordRecentHookUserMsg(convId, userInput);
           this.store.appendEvent(convId, `hook_user_${now}`, {
             type: "userMessage",
@@ -1484,6 +1698,11 @@ export class AntigravityAdapter {
     this.activeChildProcs.clear();
     this.pendingApprovals.clear();
     this.pendingQuestions.clear();
+    for (const pending of this.pendingRelayAcks.values()) {
+      clearTimeout(pending.timer);
+      try { pending.resolve({ ok: false, error: "stopped" }); } catch { /* ignore */ }
+    }
+    this.pendingRelayAcks.clear();
   }
 
   public async syncDesktopState(): Promise<void> {
@@ -1606,8 +1825,10 @@ export class AntigravityAdapter {
                 rawProjId === "outside-of-project" ? "Scratchpad · 自由对话" : `Project ${rawProjId.slice(0, 6)}`
               );
             }
+            const isLocallyStreaming = this.activeCliRelayConvs.has(item.id);
             const cancelSuppressed = this.isCancelSuppressionActive(item.id);
-            const rawNextState = mapLsRunState(item.state?.runState);
+            const lsRunState = mapLsRunState(item.state?.runState);
+            const rawNextState: RunState = isLocallyStreaming ? (existing?.runState || "RUN_STATE_RUNNING") : lsRunState;
             const nextState: RunState = cancelSuppressed && rawNextState !== "RUN_STATE_IDLE" ? "RUN_STATE_IDLE" : rawNextState;
             const prevState = existing?.runState;
             if (cancelSuppressed && rawNextState === "RUN_STATE_IDLE") {
@@ -1637,7 +1858,7 @@ export class AntigravityAdapter {
             if (nextState === "RUN_STATE_RUNNING") {
               activeWatchCandidates.add(item.id);
             }
-            if (!cancelSuppressed && prevState && prevState !== nextState && this.transcriptFileCursors.has(item.id)) {
+            if (!isLocallyStreaming && !cancelSuppressed && prevState && prevState !== nextState && this.transcriptFileCursors.has(item.id)) {
               this.syncTranscriptForConversation(item.id);
               if (nextState === "RUN_STATE_IDLE") {
                 const aborted = prevState === "RUN_STATE_CANCELLING";
@@ -1832,16 +2053,24 @@ export class AntigravityAdapter {
           }
           pendingTools.clear();
           const rawContent = String(obj.content || "");
-          const cleanText = extractUserRequestText(rawContent);
+          const rawUserText = extractUserRequestText(rawContent);
+          const cleanText = extractDisplayUserPrompt(rawUserText);
           const mediaAttachments = extractTranscriptMediaAttachments(obj.media, rawContent, stepIdx);
           if (cleanText || mediaAttachments.length > 0) {
-            const skipDup = cleanText
-              ? (this.consumeRecentMobilePrompt(conversationId, cleanText) ||
-                 this.consumeRecentHookUserMsg(conversationId, cleanText))
-              : false;
-            // Even if PreInvocation hook emitted the bare text 100ms earlier, re-emit with `attachments`
-            // so Mobile merges desktop-uploaded images into the exact same user bubble in-place!
-            if (!skipDup || mediaAttachments.length > 0) {
+            const matchedMobile = Boolean(
+              (rawUserText && this.consumeRecentMobilePrompt(conversationId, rawUserText)) ||
+              (cleanText && this.consumeRecentMobilePrompt(conversationId, cleanText))
+            );
+            const matchedHook = Boolean(
+              !matchedMobile &&
+              ((rawUserText && this.consumeRecentHookUserMsg(conversationId, rawUserText)) ||
+               (cleanText && this.consumeRecentHookUserMsg(conversationId, cleanText)))
+            );
+            // If this came from Desktop hook 100ms earlier without images, re-emit with `attachments`
+            // so Mobile merges desktop-uploaded images into the same user bubble in-place.
+            // If it came from Mobile (`matchedMobile`), Mobile already emitted text + attachments!
+            const shouldEmit = !matchedMobile && (!matchedHook || mediaAttachments.length > 0);
+            if (shouldEmit) {
               this.store.appendEvent(conversationId, `step_${stepIdx}`, {
                 type: "userMessage",
                 clientMsgId: `desktop_step_${conversationId}_${stepIdx}`,
@@ -2116,11 +2345,13 @@ export class AntigravityAdapter {
   }
 
   /**
+  /**
    * Creates a real Antigravity conversation inside `~/.gemini/antigravity` so Desktop & Mobile
    * always share one single UUID:
-   *   1) Official `ConversationService.CreateConversation` (if LS credentials available)
+   *   1) Official `ConversationService.CreateConversation` (if LS credentials available; retried once on transient error)
    *   2) Active MCP App Relay `target: "new"` (if initialPrompt provided & a desktop relay is alive!)
-   *   3) Native `agy acp --app-data-dir antigravity` `session/new`
+   *   3) Native `agy acp --app-data-dir antigravity` `session/new` ONLY when Desktop Antigravity is NOT running
+   *      (prevents split-brain writes when Desktop's main Language Server is alive).
    */
   public async createDesktopSyncedConversation(params: {
     projectId: string;
@@ -2128,18 +2359,27 @@ export class AntigravityAdapter {
     model: string;
     effort: string;
     initialPrompt?: string;
+    displayPrompt?: string;
+    clientMsgId?: string;
+    references?: ContextReference[];
     attachments?: MobileAttachmentInput[];
+    handoffNotice?: { sourceConversationId: string; sourceTitle: string };
+    allowOfflineAcpFallback?: boolean;
   }): Promise<Conversation> {
     const lsCreds = this.getDesktopLsCredentials();
     const now = Date.now();
     const project = this.store.getProject(params.projectId);
     const cwd = project?.rootPath && fs.existsSync(project.rootPath) ? project.rootPath : process.cwd();
     const incomingAttachments = params.attachments || [];
-    const hasInitialContent = Boolean((params.initialPrompt && params.initialPrompt.trim().length > 0) || incomingAttachments.length > 0);
     const cleanInitialPrompt = (params.initialPrompt || "").trim();
+    const cleanDisplayPrompt = (params.displayPrompt !== undefined ? params.displayPrompt : cleanInitialPrompt).trim();
+    const hasInitialContent = Boolean(cleanInitialPrompt.length > 0 || incomingAttachments.length > 0);
+    const clientMsgId = params.clientMsgId || `init_${crypto.randomBytes(6).toString("hex")}`;
+    const refs = params.references || [];
 
     if (!this.demoMode && lsCreds) {
-      try {
+      const origin = validateLoopbackOrigin(lsCreds.address);
+      if (origin) {
         const preSaved = incomingAttachments.length > 0
           ? this.persistMobileAttachments(`new_${now}`, incomingAttachments)
           : [];
@@ -2155,72 +2395,102 @@ export class AntigravityAdapter {
           body.prompt = [{ text: promptForLs || "请查看我上传的图片。" }];
         }
 
-        const res = await fetch(`http://${lsCreds.address}/product.v1.ConversationService/CreateConversation`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": lsCreds.csrfToken
-          },
-          body: JSON.stringify(body),
-          signal: AbortSignal.timeout(4000)
-        });
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const res = await fetch(`${origin}/product.v1.ConversationService/CreateConversation`, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-antigravity-csrf-token": lsCreds.csrfToken
+              },
+              body: JSON.stringify(body),
+              signal: AbortSignal.timeout(4500)
+            });
 
-        if (res.ok) {
-          const data = (await res.json()) as {
-            conversation?: {
-              id: string;
-              metadata?: { projectId?: string };
-              annotations?: { title?: string };
-              state?: { runState?: string };
-            };
-          };
-          if (data.conversation?.id) {
-            const createdId = data.conversation.id;
-            const conv: Conversation = {
-              id: createdId,
-              projectId: data.conversation.metadata?.projectId || params.projectId || "outside-of-project",
-              title: data.conversation.annotations?.title || params.title || "新对话",
-              summary: (cleanInitialPrompt || (preSaved.length > 0 ? `[图片 ×${preSaved.length}]` : "")).slice(0, 80),
-              runState: hasInitialContent ? "RUN_STATE_RUNNING" : "RUN_STATE_IDLE",
-              model: params.model,
-              effort: params.effort,
-              pinned: false,
-              starred: false,
-              archived: false,
-              tags: ["mobile"],
-              groupId: "",
-              latestSequence: 0,
-              createdAtMs: now,
-              updatedAtMs: now,
-              source: "conversation_service"
-            };
-            this.store.upsertConversation(conv);
-            this.ensureTranscriptWatcher(createdId);
-            if (hasInitialContent) {
-              const turnId = `turn_${crypto.randomBytes(6).toString("hex")}`;
-              this.recordRecentMobilePrompt(createdId, promptForLs || cleanInitialPrompt);
-              this.store.appendEvent(createdId, turnId, {
-                type: "userMessage",
-                clientMsgId: `init_${crypto.randomBytes(6).toString("hex")}`,
-                text: cleanInitialPrompt,
-                references: [],
-                attachments: preSaved.length > 0
-                  ? preSaved.map(({ id, fileName, mimeType, path: p }) => ({ id, fileName, mimeType, path: p }))
-                  : undefined
-              });
-              this.store.appendEvent(createdId, turnId, {
-                type: "runStateChanged",
-                state: "RUN_STATE_RUNNING",
-                focus: "桌面端已创建并开始执行..."
-              });
+            if (res.ok) {
+              this.lsEndpointHealthy = true;
+              this.lsEndpointFailureCount = 0;
+              const data = (await res.json()) as {
+                conversation?: {
+                  id: string;
+                  metadata?: { projectId?: string };
+                  annotations?: { title?: string };
+                  state?: { runState?: string };
+                };
+              };
+              if (data.conversation?.id) {
+                const createdId = data.conversation.id;
+                const conv: Conversation = {
+                  id: createdId,
+                  projectId: data.conversation.metadata?.projectId || params.projectId || "outside-of-project",
+                  title: data.conversation.annotations?.title || params.title || "新对话",
+                  summary: (cleanDisplayPrompt || (preSaved.length > 0 ? `[图片 ×${preSaved.length}]` : "")).slice(0, 80),
+                  runState: hasInitialContent ? "RUN_STATE_RUNNING" : "RUN_STATE_IDLE",
+                  model: params.model,
+                  effort: params.effort,
+                  pinned: false,
+                  starred: false,
+                  archived: false,
+                  tags: ["mobile"],
+                  groupId: "",
+                  latestSequence: 0,
+                  createdAtMs: now,
+                  updatedAtMs: now,
+                  source: "conversation_service"
+                };
+                this.store.upsertConversation(conv);
+                this.ensureTranscriptWatcher(createdId);
+                if (hasInitialContent) {
+                  const turnId = `turn_${crypto.randomBytes(6).toString("hex")}`;
+                  if (promptForLs) this.recordRecentMobilePrompt(createdId, promptForLs);
+                  if (cleanInitialPrompt) this.recordRecentMobilePrompt(createdId, cleanInitialPrompt);
+                  if (cleanDisplayPrompt) this.recordRecentMobilePrompt(createdId, cleanDisplayPrompt);
+                  if (params.handoffNotice) {
+                    this.store.appendEvent(createdId, `handoff_info_${now}`, {
+                      type: "syncNotice",
+                      kind: "info",
+                      title: "已实时同步至桌面端续聊",
+                      message: `已自动携带「${params.handoffNotice.sourceTitle}」的上下文，并在桌面端同步执行。`,
+                      conversationId: params.handoffNotice.sourceConversationId
+                    });
+                  }
+                  const userEvt = this.store.appendEvent(
+                    createdId,
+                    turnId,
+                    {
+                      type: "userMessage",
+                      clientMsgId,
+                      text: cleanDisplayPrompt,
+                      references: refs,
+                      attachments: preSaved.length > 0
+                        ? preSaved.map(({ id, fileName, mimeType, path: p }) => ({ id, fileName, mimeType, path: p }))
+                        : undefined
+                    },
+                    params.clientMsgId
+                  );
+                  if (params.clientMsgId) {
+                    this.store.recordIdempotency(params.clientMsgId, createdId, userEvt.sequence);
+                  }
+                  const focus = params.handoffNotice ? "已同步至桌面端继续执行..." : "桌面端已创建并开始执行...";
+                  this.focusTextByConv.set(createdId, focus);
+                  this.store.appendEvent(createdId, turnId, {
+                    type: "runStateChanged",
+                    state: "RUN_STATE_RUNNING",
+                    focus
+                  });
+                }
+                this.store.notifyWorkspaceChanged();
+                return this.store.getConversation(createdId) || conv;
+              }
+            } else if (res.status === 401 || res.status === 403) {
+              this.invalidateDesktopLsCredentials();
+              break;
             }
-            this.store.notifyWorkspaceChanged();
-            return this.store.getConversation(createdId) || conv;
+          } catch {
+            // Retry once on transient loopback timeout before falling back
           }
         }
-      } catch {
-        // Fallback below
       }
     }
 
@@ -2234,8 +2504,8 @@ export class AntigravityAdapter {
         const conv: Conversation = {
           id: relayCreatedId,
           projectId: params.projectId,
-          title: params.title || (cleanInitialPrompt || "图片对话").slice(0, 34),
-          summary: cleanInitialPrompt.slice(0, 80),
+          title: params.title || (cleanDisplayPrompt || "图片对话").slice(0, 34),
+          summary: cleanDisplayPrompt.slice(0, 80),
           runState: "RUN_STATE_RUNNING",
           model: params.model,
           effort: params.effort,
@@ -2252,34 +2522,62 @@ export class AntigravityAdapter {
         this.store.upsertConversation(conv);
         this.ensureTranscriptWatcher(relayCreatedId);
         const turnId = `turn_${crypto.randomBytes(6).toString("hex")}`;
-        this.recordRecentMobilePrompt(relayCreatedId, cleanInitialPrompt);
-        this.store.appendEvent(relayCreatedId, turnId, {
-          type: "userMessage",
-          clientMsgId: `init_${crypto.randomBytes(6).toString("hex")}`,
-          text: cleanInitialPrompt,
-          references: [],
-          attachments: preSaved.length > 0
-            ? preSaved.map(({ id, fileName, mimeType, path: p }) => ({ id, fileName, mimeType, path: p }))
-            : undefined
-        });
+        if (cleanInitialPrompt) this.recordRecentMobilePrompt(relayCreatedId, cleanInitialPrompt);
+        if (cleanDisplayPrompt) this.recordRecentMobilePrompt(relayCreatedId, cleanDisplayPrompt);
+        if (params.handoffNotice) {
+          this.store.appendEvent(relayCreatedId, `handoff_info_${now}`, {
+            type: "syncNotice",
+            kind: "info",
+            title: "已实时同步至桌面端续聊",
+            message: `已自动携带「${params.handoffNotice.sourceTitle}」的上下文，并在桌面端同步执行。`,
+            conversationId: params.handoffNotice.sourceConversationId
+          });
+        }
+        const userEvt = this.store.appendEvent(
+          relayCreatedId,
+          turnId,
+          {
+            type: "userMessage",
+            clientMsgId,
+            text: cleanDisplayPrompt,
+            references: refs,
+            attachments: preSaved.length > 0
+              ? preSaved.map(({ id, fileName, mimeType, path: p }) => ({ id, fileName, mimeType, path: p }))
+              : undefined
+          },
+          params.clientMsgId
+        );
+        if (params.clientMsgId) {
+          this.store.recordIdempotency(params.clientMsgId, relayCreatedId, userEvt.sequence);
+        }
+        const focus = params.handoffNotice ? "已同步至桌面端继续执行..." : "桌面端已启动同步对话...";
+        this.focusTextByConv.set(relayCreatedId, focus);
         this.store.appendEvent(relayCreatedId, turnId, {
           type: "runStateChanged",
           state: "RUN_STATE_RUNNING",
-          focus: "桌面端已启动同步对话..."
+          focus
         });
+        this.store.notifyWorkspaceChanged();
         return this.store.getConversation(relayCreatedId) || conv;
       }
     }
 
-    // Tier 3: Mint a real Antigravity UUID directly inside `~/.gemini/antigravity` via ACP
-    if (!this.demoMode) {
+    // Strict Split-Brain Guard: NEVER spawn standalone `agy acp` while Desktop Antigravity is running!
+    const desktopRunning = this.isDesktopAntigravityRunning();
+    const allowOfflineAcp = params.allowOfflineAcpFallback ?? !desktopRunning;
+    if (!this.demoMode && !allowOfflineAcp) {
+      throw new Error("桌面端 Antigravity 正在运行，但本地同步通道暂未就绪（请确认桌面端 Agy Go 插件已启用，或发送任意一句触发自动注册）。");
+    }
+
+    // Tier 3 (Offline Mode ONLY — Desktop Antigravity is closed): Mint a real Antigravity UUID via ACP
+    if (!this.demoMode && allowOfflineAcp) {
       const acpSessionId = await this.mintAcpDesktopSession(cwd).catch(() => null);
       if (acpSessionId) {
         const conv: Conversation = {
           id: acpSessionId,
           projectId: params.projectId,
           title: params.title || "新对话",
-          summary: cleanInitialPrompt.slice(0, 80),
+          summary: cleanDisplayPrompt.slice(0, 80),
           runState: "RUN_STATE_IDLE",
           model: params.model,
           effort: params.effort,
@@ -2297,10 +2595,11 @@ export class AntigravityAdapter {
         if (hasInitialContent) {
           await this.sendPrompt({
             conversationId: acpSessionId,
-            clientMsgId: `init_${crypto.randomBytes(6).toString("hex")}`,
+            clientMsgId,
             text: cleanInitialPrompt,
             model: params.model,
             effort: params.effort,
+            references: refs,
             attachments: incomingAttachments
           });
         }
@@ -2339,10 +2638,14 @@ export class AntigravityAdapter {
     effort?: string;
     references?: ContextReference[];
     attachments?: { id: string; fileName: string; mimeType: string; dataBase64?: string }[];
-  }): Promise<{ accepted: boolean; userMessageSequence: number; redirectedConversationId?: string }> {
-    const existingSeq = this.store.checkIdempotency(params.clientMsgId);
-    if (existingSeq !== null) {
-      return { accepted: true, userMessageSequence: existingSeq };
+  }): Promise<{ accepted: boolean; userMessageSequence: number; redirectedConversationId?: string; autoHandedOff?: boolean }> {
+    const existingIdem = this.store.checkIdempotencyRecord(params.clientMsgId);
+    if (existingIdem !== null) {
+      return {
+        accepted: true,
+        userMessageSequence: existingIdem.sequence,
+        redirectedConversationId: existingIdem.conversationId !== params.conversationId ? existingIdem.conversationId : undefined
+      };
     }
 
     const conv = this.store.getConversation(params.conversationId);
@@ -2353,92 +2656,165 @@ export class AntigravityAdapter {
 
     const model = params.model || conv.model || "Gemini 4 Neon";
     const effort = params.effort || conv.effort || "high";
+    const refs = params.references || [];
+    const rawAttachments = params.attachments || [];
 
-    // Upgrade empty 0-event placeholder conversations directly into native Desktop ConversationService sessions
+    // Upgrade empty 0-event placeholder conversations directly into native Desktop synced sessions
     // so they appear & stream live inside the exact target Desktop project folder!
     if (
       !this.demoMode &&
       conv.latestSequence === 0 &&
       !this.hasActiveDesktopRelay(params.conversationId) &&
-      this.getDesktopLsCredentials()
+      (this.getDesktopLsCredentials() || this.hasAnyActiveDesktopRelay())
     ) {
-      const refPrefix = (params.references || []).length > 0
-        ? `参考上下文：\n${(params.references || []).map((r) => `- ${r.displayLabel} (${r.value})`).join("\n")}\n\n`
+      const refPrefix = refs.length > 0
+        ? `参考上下文：\n${refs.map((r) => `- ${r.displayLabel} (${r.value})`).join("\n")}\n\n`
         : "";
       const fullPrompt = `${refPrefix}${params.text}`;
       const autoTitle = (conv.title === "新对话" || conv.title === "New Conversation")
-        ? params.text.replace(/\s+/g, " ").trim().slice(0, 34)
+        ? (params.text.replace(/\s+/g, " ").trim().slice(0, 34) || "图片对话")
         : conv.title;
-      const upgraded = await this.createDesktopSyncedConversation({
-        projectId: conv.projectId,
-        title: autoTitle,
-        model,
-        effort,
-        initialPrompt: fullPrompt,
-        attachments: params.attachments || []
-      });
-      if (upgraded.source === "conversation_service" && upgraded.id !== conv.id) {
-        if (conv.source === "conversation_service") {
-          this.deleteDesktopConversationInLS(conv.id).catch(() => {});
+      try {
+        const upgraded = await this.createDesktopSyncedConversation({
+          projectId: conv.projectId,
+          title: autoTitle,
+          model,
+          effort,
+          initialPrompt: fullPrompt,
+          displayPrompt: params.text,
+          clientMsgId: params.clientMsgId,
+          references: refs,
+          attachments: rawAttachments,
+          allowOfflineAcpFallback: false
+        });
+        if ((upgraded.source === "conversation_service" || upgraded.source === "desktop_mirror") && upgraded.id !== conv.id) {
+          if (conv.source === "conversation_service") {
+            this.deleteDesktopConversationInLS(conv.id).catch(() => {});
+          }
+          this.store.deleteConversation(conv.id);
+          this.store.notifyWorkspaceChanged();
+          return {
+            accepted: true,
+            userMessageSequence: upgraded.latestSequence,
+            redirectedConversationId: upgraded.id
+          };
         }
-        this.store.deleteConversation(conv.id);
-        this.store.notifyWorkspaceChanged();
-        return {
-          accepted: true,
-          userMessageSequence: upgraded.latestSequence,
-          redirectedConversationId: upgraded.id
-        };
+      } catch {
+        // Fall through to routing below
       }
     }
 
-    const turnId = `turn_${crypto.randomBytes(6).toString("hex")}`;
-
-    if (conv.title === "新对话" || conv.title === "New Conversation") {
-      const autoTitle = params.text.replace(/\s+/g, " ").trim().slice(0, 34);
-      this.store.updateConversationFields(params.conversationId, { title: autoTitle, model, effort });
-      this.syncTitleToDesktopLS(params.conversationId, autoTitle).catch(() => {});
-    } else if (params.model || params.effort) {
-      this.store.updateConversationFields(params.conversationId, { model, effort });
-    }
-
-    this.recordRecentMobilePrompt(params.conversationId, params.text);
-    const savedAttachments = this.persistMobileAttachments(params.conversationId, params.attachments || []);
-
-    const userEvt = this.store.appendEvent(
-      params.conversationId,
-      turnId,
-      {
-        type: "userMessage",
-        clientMsgId: params.clientMsgId,
-        text: params.text,
-        references: params.references || [],
-        attachments: savedAttachments.length > 0
-          ? savedAttachments.map(({ id, fileName, mimeType, path: p }) => ({ id, fileName, mimeType, path: p }))
-          : undefined
-      },
-      params.clientMsgId
-    );
-
-    const abort = new AbortController();
-    this.activeAbortControllers.set(params.conversationId, abort);
-    const initialFocus = `正在派发至 ${model}...`;
-    this.focusTextByConv.set(params.conversationId, initialFocus);
-    this.store.appendEvent(params.conversationId, turnId, {
-      type: "runStateChanged",
-      state: "RUN_STATE_RUNNING",
-      focus: initialFocus
-    });
-
     if (this.demoMode) {
-      this.runSimulatedTurn(params.conversationId, turnId, params.text, params.references || [], abort.signal).catch((err) => {
+      const turnId = `turn_${crypto.randomBytes(6).toString("hex")}`;
+      if (conv.title === "新对话" || conv.title === "New Conversation") {
+        const autoTitle = params.text.replace(/\s+/g, " ").trim().slice(0, 34) || "图片对话";
+        this.store.updateConversationFields(params.conversationId, { title: autoTitle, model, effort });
+      } else if (params.model || params.effort) {
+        this.store.updateConversationFields(params.conversationId, { model, effort });
+      }
+      const savedAttachments = this.persistMobileAttachments(params.conversationId, rawAttachments);
+      const userEvt = this.store.appendEvent(
+        params.conversationId,
+        turnId,
+        {
+          type: "userMessage",
+          clientMsgId: params.clientMsgId,
+          text: params.text,
+          references: refs,
+          attachments: savedAttachments.length > 0
+            ? savedAttachments.map(({ id, fileName, mimeType, path: p }) => ({ id, fileName, mimeType, path: p }))
+            : undefined
+        },
+        params.clientMsgId
+      );
+      const abort = new AbortController();
+      this.activeAbortControllers.set(params.conversationId, abort);
+      const initialFocus = `正在派发至 ${model}...`;
+      this.focusTextByConv.set(params.conversationId, initialFocus);
+      this.store.appendEvent(params.conversationId, turnId, {
+        type: "runStateChanged",
+        state: "RUN_STATE_RUNNING",
+        focus: initialFocus
+      });
+      this.runSimulatedTurn(params.conversationId, turnId, params.text, refs, abort.signal).catch((err) => {
         this.emitError(params.conversationId, turnId, String(err));
       });
       return { accepted: true, userMessageSequence: userEvt.sequence };
     }
 
-    // Tier 1 (Optimal): Live MCP App Relay attached to this exact desktop conversation!
-    if (this.hasActiveDesktopRelay(params.conversationId)) {
-      this.dispatchViaDesktopMcpRelay(conv, turnId, params.text, params.references || [], savedAttachments).catch((err) => {
+    // Brief grace wait if Desktop holds an active lock on this tab and its MCP App iframe is mid-reconnect
+    let hasRelay = this.hasActiveDesktopRelay(params.conversationId);
+    if (!hasRelay && this.isLockedByDesktopLS(params.conversationId)) {
+      await new Promise((r) => setTimeout(r, 350));
+      hasRelay = this.hasActiveDesktopRelay(params.conversationId);
+    }
+
+    // Tier 1 (Optimal — In-Place): Live MCP App Relay attached to this exact desktop conversation!
+    // Wait up to 3.5s for fast loopback ACK (~50-250ms in healthy state). If the iframe closed/stalled,
+    // transparently auto-handoff to native Desktop instead of leaving orphan events or a dead-end card!
+    if (hasRelay) {
+      const turnId = `turn_${crypto.randomBytes(6).toString("hex")}`;
+      const savedAttachments = this.persistMobileAttachments(params.conversationId, rawAttachments);
+      this.recordRecentMobilePrompt(params.conversationId, params.text);
+      const ack = await this.dispatchViaDesktopMcpRelay(conv, turnId, params.text, refs, savedAttachments, {
+        timeoutMs: 3_500,
+        suppressFailureNotice: true
+      });
+      if (ack.ok) {
+        if (conv.title === "新对话" || conv.title === "New Conversation") {
+          const autoTitle = params.text.replace(/\s+/g, " ").trim().slice(0, 34) || "图片对话";
+          this.store.updateConversationFields(params.conversationId, { title: autoTitle, model, effort });
+          this.syncTitleToDesktopLS(params.conversationId, autoTitle).catch(() => {});
+        } else if (params.model || params.effort) {
+          this.store.updateConversationFields(params.conversationId, { model, effort });
+        }
+        const userEvt = this.store.appendEvent(
+          params.conversationId,
+          turnId,
+          {
+            type: "userMessage",
+            clientMsgId: params.clientMsgId,
+            text: params.text,
+            references: refs,
+            attachments: savedAttachments.length > 0
+              ? savedAttachments.map(({ id, fileName, mimeType, path: p }) => ({ id, fileName, mimeType, path: p }))
+              : undefined
+          },
+          params.clientMsgId
+        );
+        return { accepted: true, userMessageSequence: userEvt.sequence };
+      }
+      // Stale/unresponsive relay was invalidated inside dispatchViaDesktopMcpRelay -> fall through seamlessly!
+    }
+
+    // Tier 2 (Zero-Click Running Hook Injection): Desktop is actively executing this exact conversation!
+    const recentlyActiveHook = (Date.now() - (this.lastHookActivityByConv.get(params.conversationId) || 0)) < 15_000;
+    const isDesktopRunning = !this.activeCliRelayConvs.has(params.conversationId) &&
+      (conv.runState === "RUN_STATE_RUNNING" || recentlyActiveHook);
+    if (isDesktopRunning) {
+      const turnId = `turn_${crypto.randomBytes(6).toString("hex")}`;
+      if (params.model || params.effort) {
+        this.store.updateConversationFields(params.conversationId, { model, effort });
+      }
+      this.recordRecentMobilePrompt(params.conversationId, params.text);
+      const savedAttachments = this.persistMobileAttachments(params.conversationId, rawAttachments);
+      const userEvt = this.store.appendEvent(
+        params.conversationId,
+        turnId,
+        {
+          type: "userMessage",
+          clientMsgId: params.clientMsgId,
+          text: params.text,
+          references: refs,
+          attachments: savedAttachments.length > 0
+            ? savedAttachments.map(({ id, fileName, mimeType, path: p }) => ({ id, fileName, mimeType, path: p }))
+            : undefined
+        },
+        params.clientMsgId
+      );
+      const abort = new AbortController();
+      this.activeAbortControllers.set(params.conversationId, abort);
+      this.dispatchViaRunningHookQueue(conv, turnId, params.text, refs, savedAttachments, model, effort).catch((err) => {
         if (!abort.signal.aborted) {
           this.emitError(params.conversationId, turnId, err instanceof Error ? err.message : String(err));
         }
@@ -2446,61 +2822,145 @@ export class AntigravityAdapter {
       return { accepted: true, userMessageSequence: userEvt.sequence };
     }
 
-    // Check if Desktop Antigravity holds an in-memory lock on this conversation
-    const desktopLocked = this.isLockedByDesktopLS(params.conversationId);
-    if (desktopLocked) {
-      const recentlyActiveHook = (Date.now() - (this.lastHookActivityByConv.get(params.conversationId) || 0)) < 15_000;
-      const isDesktopRunning = conv.runState === "RUN_STATE_RUNNING" || recentlyActiveHook;
-
-      if (isDesktopRunning) {
-        // Tier 2 (Zero-Click Running Hook Injection): inject seamlessly into Desktop's active execution loop!
-        this.dispatchViaRunningHookQueue(conv, turnId, params.text, params.references || [], savedAttachments).catch((err) => {
-          if (!abort.signal.aborted) {
-            this.emitError(params.conversationId, turnId, err instanceof Error ? err.message : String(err));
-          }
-        });
-        return { accepted: true, userMessageSequence: userEvt.sequence };
+    // CRITICAL SPLIT-BRAIN GUARD:
+    // Whenever Desktop Antigravity's main Language Server is running, NEVER spawn standalone `agy acp`
+    // to mutate `~/.gemini/antigravity/conversations/<uuid>.db` behind Desktop's back (Desktop will NOT
+    // hot-reload external SQLite writes and will stay frozen on the previous turn!).
+    // Instead, automatically and seamlessly hand off to a native Desktop synced conversation carrying full
+    // recent context + attachments so Desktop & Mobile stay 100% real-time aligned with ZERO user friction!
+    const desktopRunning = this.isDesktopAntigravityRunning(true);
+    if (desktopRunning) {
+      const canCreateNativeDesktop = Boolean(this.getDesktopLsCredentials()) || this.hasAnyActiveDesktopRelay();
+      if (canCreateNativeDesktop) {
+        try {
+          const handoff = await this.handoffLockedConversation({
+            sourceConversationId: params.conversationId,
+            pendingPrompt: params.text,
+            model,
+            effort,
+            references: refs,
+            attachments: rawAttachments,
+            clientMsgId: params.clientMsgId
+          });
+          return {
+            accepted: true,
+            userMessageSequence: handoff.conversation.latestSequence,
+            redirectedConversationId: handoff.conversation.id,
+            autoHandedOff: true
+          };
+        } catch (err) {
+          const turnId = `turn_${crypto.randomBytes(6).toString("hex")}`;
+          const savedAttachments = this.persistMobileAttachments(params.conversationId, rawAttachments);
+          const userEvt = this.store.appendEvent(
+            params.conversationId,
+            turnId,
+            {
+              type: "userMessage",
+              clientMsgId: params.clientMsgId,
+              text: params.text,
+              references: refs,
+              attachments: savedAttachments.length > 0
+                ? savedAttachments.map(({ id, fileName, mimeType, path: p }) => ({ id, fileName, mimeType, path: p }))
+                : undefined
+            },
+            params.clientMsgId
+          );
+          this.focusTextByConv.set(params.conversationId, "等待桌面同步就绪");
+          this.store.appendEvent(params.conversationId, turnId, {
+            type: "syncNotice",
+            kind: "error",
+            title: "桌面实时同步通道暂不可用",
+            message: err instanceof Error
+              ? err.message
+              : "为防止与运行中的桌面端产生脑裂不同步，已暂停离线执行。请在桌面端任一会话发送一条消息以刷新本地同步凭证。",
+            pendingPrompt: params.text,
+            conversationId: params.conversationId
+          });
+          this.store.appendEvent(params.conversationId, turnId, {
+            type: "runStateChanged",
+            state: "RUN_STATE_IDLE",
+            focus: "等待桌面同步就绪"
+          });
+          return { accepted: true, userMessageSequence: userEvt.sequence };
+        }
       }
 
-      // Brief grace wait in case a desktop relay iframe is mid-reconnect (< 500ms)
-      await new Promise((r) => setTimeout(r, 450));
-      if (this.hasActiveDesktopRelay(params.conversationId)) {
-        this.dispatchViaDesktopMcpRelay(conv, turnId, params.text, params.references || [], savedAttachments).catch((err) => {
-          if (!abort.signal.aborted) {
-            this.emitError(params.conversationId, turnId, err instanceof Error ? err.message : String(err));
-          }
-        });
-        return { accepted: true, userMessageSequence: userEvt.sequence };
-      }
-
-      // Tier 4 (Graceful Non-Destructive Handoff Prompt — never corrupts desktop RAM nor pollutes chat markdown!)
-      this.activeAbortControllers.delete(params.conversationId);
-      this.focusTextByConv.set(params.conversationId, "可一键接力继续");
+      // Desktop is alive, but neither LS credentials nor any relay is registered yet: refuse split-brain ACP!
+      const turnId = `turn_${crypto.randomBytes(6).toString("hex")}`;
+      const savedAttachments = this.persistMobileAttachments(params.conversationId, rawAttachments);
+      const userEvt = this.store.appendEvent(
+        params.conversationId,
+        turnId,
+        {
+          type: "userMessage",
+          clientMsgId: params.clientMsgId,
+          text: params.text,
+          references: refs,
+          attachments: savedAttachments.length > 0
+            ? savedAttachments.map(({ id, fileName, mimeType, path: p }) => ({ id, fileName, mimeType, path: p }))
+            : undefined
+        },
+        params.clientMsgId
+      );
+      this.focusTextByConv.set(params.conversationId, "等待桌面端注册通道");
       this.store.appendEvent(params.conversationId, turnId, {
         type: "syncNotice",
-        kind: "desktop_locked_needs_handoff",
-        title: "该历史桌面会话尚未完成首次自动挂载",
-        message: "为保护桌面端内存上下文不被覆盖：轻点下方「无缝接力继续」可自动携带上下文同步执行，或在桌面端该窗口发任意一句激活永久直连。",
+        kind: "error",
+        title: "桌面端同步凭证尚未注册",
+        message: "检测到桌面端 Antigravity 正在运行，为避免双端不同步已拦截离线执行。请在桌面端任意对话发送一句消息或打开侧边栏 Agy Go 插件，即可恢复全自动实时同步。",
         pendingPrompt: params.text,
         conversationId: params.conversationId
       });
       this.store.appendEvent(params.conversationId, turnId, {
         type: "runStateChanged",
         state: "RUN_STATE_IDLE",
-        focus: "等待接力"
+        focus: "等待桌面端注册通道"
       });
       return { accepted: true, userMessageSequence: userEvt.sequence };
     }
 
-    // Tier 3 (Cold Session / Desktop Closed): Resume directly in-place on the exact same UUID via ACP!
+    // Tier 3 (Offline Mode ONLY — Desktop Antigravity is closed): Resume directly in-place on the same UUID via ACP!
+    const turnId = `turn_${crypto.randomBytes(6).toString("hex")}`;
+    if (conv.title === "新对话" || conv.title === "New Conversation") {
+      const autoTitle = params.text.replace(/\s+/g, " ").trim().slice(0, 34) || "图片对话";
+      this.store.updateConversationFields(params.conversationId, { title: autoTitle, model, effort });
+    } else if (params.model || params.effort) {
+      this.store.updateConversationFields(params.conversationId, { model, effort });
+    }
+    this.recordRecentMobilePrompt(params.conversationId, params.text);
+    const savedAttachments = this.persistMobileAttachments(params.conversationId, rawAttachments);
+    const userEvt = this.store.appendEvent(
+      params.conversationId,
+      turnId,
+      {
+        type: "userMessage",
+        clientMsgId: params.clientMsgId,
+        text: params.text,
+        references: refs,
+        attachments: savedAttachments.length > 0
+          ? savedAttachments.map(({ id, fileName, mimeType, path: p }) => ({ id, fileName, mimeType, path: p }))
+          : undefined
+      },
+      params.clientMsgId
+    );
+    const abort = new AbortController();
+    this.activeAbortControllers.set(params.conversationId, abort);
+    const initialFocus = `桌面端离线，正在后台派发至 ${model}...`;
+    this.focusTextByConv.set(params.conversationId, initialFocus);
+    this.store.appendEvent(params.conversationId, turnId, {
+      type: "runStateChanged",
+      state: "RUN_STATE_RUNNING",
+      focus: initialFocus
+    });
+
     this.runViaDesktopAcp(
       conv,
       turnId,
       params.text,
       model,
       effort,
-      params.references || [],
-      params.attachments || [],
+      refs,
+      rawAttachments,
       abort.signal
     ).catch((err) => {
       if (!abort.signal.aborted) {
@@ -2511,11 +2971,46 @@ export class AntigravityAdapter {
     return { accepted: true, userMessageSequence: userEvt.sequence };
   }
 
+  private terminateActiveAcpForConversation(conversationId: string): void {
+    const prevHandle = this.activeAcpHandles.get(conversationId);
+    if (prevHandle) {
+      try { prevHandle.cancel(); } catch { /* ignore */ }
+      this.activeAcpHandles.delete(conversationId);
+    }
+    const prevProc = this.activeChildProcs.get(conversationId);
+    if (prevProc) {
+      this.activeChildProcs.delete(conversationId);
+      try { prevProc.stdin?.end(); } catch { /* ignore */ }
+      try { prevProc.kill("SIGTERM"); } catch { /* ignore */ }
+      setTimeout(() => {
+        try {
+          if (prevProc.exitCode === null && !prevProc.killed) {
+            prevProc.kill("SIGKILL");
+          }
+        } catch {
+          // ignore
+        }
+      }, 900);
+    }
+    for (const [approvalId, pending] of Array.from(this.pendingApprovals.entries())) {
+      if (pending.conversationId === conversationId) {
+        this.pendingApprovals.delete(approvalId);
+        pending.resolve("APPROVAL_DECISION_DENY", "superseded");
+      }
+    }
+    for (const [questionId, pending] of Array.from(this.pendingQuestions.entries())) {
+      if (pending.conversationId === conversationId) {
+        this.pendingQuestions.delete(questionId);
+        pending.resolve([], "");
+      }
+    }
+  }
+
   private async mintAcpDesktopSession(cwd: string): Promise<string | null> {
     return await new Promise<string | null>((resolve) => {
       const proc = spawn(this.resolveAgyBinary(), ["acp", "--app-data-dir", this.appDataDirName, "--stdio"], {
         cwd,
-        env: { ...process.env },
+        env: { ...process.env, AGY_GO_ACP_SUBPROCESS: "1" },
         stdio: ["pipe", "pipe", "pipe"]
       });
       let buf = "";
@@ -2595,6 +3090,8 @@ export class AntigravityAdapter {
       acpArgs.push("--dangerously-skip-permissions");
     }
 
+    // Prevent zombie ACP subprocess leaks when a previous turn on the same conversation was stalled/superseded
+    this.terminateActiveAcpForConversation(conv.id);
     this.activeCliRelayConvs.add(conv.id);
     let activeSessionId = targetResumeId || "";
     const toolCallState = new Map<string, { toolName: string; summary: string; argsJson: string; startedAtMs: number }>();
@@ -2602,7 +3099,7 @@ export class AntigravityAdapter {
     try {
       const proc = spawn(this.resolveAgyBinary(), acpArgs, {
         cwd,
-        env: { ...process.env },
+        env: { ...process.env, AGY_GO_ACP_SUBPROCESS: "1" },
         stdio: ["pipe", "pipe", "pipe"]
       });
       this.activeChildProcs.set(conv.id, proc);
@@ -3647,6 +4144,42 @@ function extractUserRequestText(raw: string): string {
   const match = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(raw);
   if (match && match[1]) return match[1].trim();
   return raw.replace(/<ADDITIONAL_METADATA>[\s\S]*$/i, "").trim();
+}
+
+export function stripHandoffTitlePrefix(title: string): string {
+  return String(title || "").replace(/^(?:↳\s*)+/, "").trim();
+}
+
+export function formatCleanHandoffTitle(sourceTitle: string | undefined, fallbackPrompt: string): string {
+  const cleanSrc = stripHandoffTitlePrefix(sourceTitle || "");
+  if (cleanSrc) {
+    return `↳ ${cleanSrc}`.slice(0, 38);
+  }
+  const cleanPrompt = String(fallbackPrompt || "").replace(/\s+/g, " ").trim();
+  return (cleanPrompt || "续聊对话").slice(0, 34);
+}
+
+/**
+ * Strips internal Agy Go auto-handoff context envelopes and mobile attachment path hints
+ * so mirrored Desktop transcripts always render only the user's clean original message.
+ */
+export function extractDisplayUserPrompt(raw: string): string {
+  let text = String(raw || "").trim();
+  const marker = "[用户最新指令]";
+  if (text.startsWith("[Agy Go 自动续聊上下文")) {
+    const idx = text.indexOf(marker);
+    if (idx >= 0) {
+      text = text.slice(idx + marker.length).trim();
+    }
+  } else if (text.startsWith("[接力自桌面会话")) {
+    const legacyMarker = "当前新指令：";
+    const idx = text.indexOf(legacyMarker);
+    if (idx >= 0) {
+      text = text.slice(idx + legacyMarker.length).trim();
+    }
+  }
+  text = text.replace(/\n*\[用户从手机端上传了\s+\d+\s+张图片[\s\S]*?\]\s*$/u, "").trim();
+  return text;
 }
 
 function summarizeToolArgs(toolName: string, args: Record<string, unknown>): string {

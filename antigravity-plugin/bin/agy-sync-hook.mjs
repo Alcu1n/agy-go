@@ -99,8 +99,7 @@ function persistDesktopLsEndpointIfPresent() {
 
 function isLsEndpointFreshOnDisk() {
   const saved = readJsonSafe(lsEndpointPath);
-  if (!saved || !saved.address || !saved.csrfToken) return false;
-  return (Date.now() - Number(saved.updatedAtMs || 0)) < 12 * 3600 * 1000;
+  return Boolean(saved && saved.address && saved.csrfToken);
 }
 
 async function checkRelayStatus(conversationId, isSessionStart) {
@@ -257,6 +256,12 @@ function buildAutoSyncInstruction(conversationId, { needRelay, needLsSync }) {
 }
 
 async function main() {
+  // Never interfere with offline Bridge-managed `agy acp` subprocesses (prevents headless MCP approval stalls & duplicate tool events)
+  if (process.env.AGY_GO_ACP_SUBPROCESS === "1") {
+    output({});
+    return;
+  }
+
   const raw = (await readStdin()).trim();
   if (!raw) {
     output({});

@@ -353,10 +353,25 @@ export class EventStore {
   }
 
   public checkIdempotency(clientMsgId: string): number | null {
+    const rec = this.checkIdempotencyRecord(clientMsgId);
+    return rec ? rec.sequence : null;
+  }
+
+  public checkIdempotencyRecord(clientMsgId: string): { conversationId: string; sequence: number } | null {
     const row = this.db
-      .prepare(`SELECT sequence FROM idempotency_keys WHERE client_msg_id = ?`)
-      .get(clientMsgId) as { sequence: number } | undefined;
-    return row ? Number(row.sequence) : null;
+      .prepare(`SELECT conversation_id, sequence FROM idempotency_keys WHERE client_msg_id = ?`)
+      .get(clientMsgId) as { conversation_id: string; sequence: number } | undefined;
+    if (!row) return null;
+    return {
+      conversationId: String(row.conversation_id),
+      sequence: Number(row.sequence)
+    };
+  }
+
+  public recordIdempotency(clientMsgId: string, conversationId: string, sequence: number): void {
+    this.db
+      .prepare(`INSERT OR REPLACE INTO idempotency_keys (client_msg_id, conversation_id, sequence, created_at_ms) VALUES (?, ?, ?, ?)`)
+      .run(clientMsgId, conversationId, sequence, Date.now());
   }
 
   public appendEvent(
