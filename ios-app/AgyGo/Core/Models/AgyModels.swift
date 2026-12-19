@@ -474,20 +474,67 @@ public enum AgentEventPayload: Codable, Sendable {
 }
 
 /// View-ready aggregated turn representation built incrementally from Append-only Event Logs.
-public struct ChatTurn: Identifiable, Sendable {
+/// Carries a monotonic `revision` counter so SwiftUI `Equatable` diffs skip unchanged historical turns in O(1).
+public struct ChatTurn: Identifiable, Equatable, Sendable {
     public let id: String
     public var role: Role
-    public var userText: String = ""
-    public var references: [ContextReference] = []
-    public var thinkingText: String = ""
-    public var thinkingCompleted: Bool = false
-    public var toolCalls: [ToolCallRecord] = []
-    public var assistantMarkdown: String = ""
-    public var assistantCompleted: Bool = false
+    public var userText: String = "" {
+        didSet {
+            if oldValue != userText {
+                userLineCount = Self.countLines(in: userText)
+                revision &+= 1
+            }
+        }
+    }
+    public private(set) var userLineCount: Int = 1
+    public var references: [ContextReference] = [] {
+        didSet { revision &+= 1 }
+    }
+    public var thinkingText: String = "" {
+        didSet { revision &+= 1 }
+    }
+    public var thinkingCompleted: Bool = false {
+        didSet { if oldValue != thinkingCompleted { revision &+= 1 } }
+    }
+    public var toolCalls: [ToolCallRecord] = [] {
+        didSet { revision &+= 1 }
+    }
+    public var assistantMarkdown: String = "" {
+        didSet { revision &+= 1 }
+    }
+    public var assistantCompleted: Bool = false {
+        didSet { if oldValue != assistantCompleted { revision &+= 1 } }
+    }
     public var timestampMs: Int64
-    public var isPendingOutbox: Bool = false
+    public var isPendingOutbox: Bool = false {
+        didSet { if oldValue != isPendingOutbox { revision &+= 1 } }
+    }
+    public var revision: UInt64 = 0
 
-    public enum Role: String, Sendable {
+    public init(id: String, role: Role, timestampMs: Int64) {
+        self.id = id
+        self.role = role
+        self.timestampMs = timestampMs
+    }
+
+    public var isLongUserMessage: Bool {
+        userText.utf8.count > 260 || userLineCount > 6
+    }
+
+    public static func == (lhs: ChatTurn, rhs: ChatTurn) -> Bool {
+        lhs.id == rhs.id && lhs.revision == rhs.revision && lhs.role == rhs.role
+    }
+
+    private static func countLines(in text: String) -> Int {
+        guard !text.isEmpty else { return 1 }
+        var lines = 1
+        for b in text.utf8 where b == 10 {
+            lines += 1
+        }
+        return lines
+    }
+
+    public enum Role: String, Equatable, Sendable {
         case user
         case assistant
     }

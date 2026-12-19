@@ -23,6 +23,9 @@ public actor LocalEventStore {
         if sqlite3_open_v2(url.path, &db, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK {
             Self.execSQL(db, "PRAGMA journal_mode = WAL;")
             Self.execSQL(db, "PRAGMA synchronous = NORMAL;")
+            Self.execSQL(db, "PRAGMA cache_size = -16000;")
+            Self.execSQL(db, "PRAGMA temp_store = MEMORY;")
+            Self.execSQL(db, "PRAGMA mmap_size = 67108864;")
             Self.setupSchema(db)
         }
     }
@@ -100,10 +103,14 @@ public actor LocalEventStore {
         var stmt: OpaquePointer?
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             while sqlite3_step(stmt) == SQLITE_ROW {
-                if let cStr = sqlite3_column_text(stmt, 0),
-                   let data = String(cString: cStr).data(using: .utf8),
-                   let host = try? decoder.decode(HostProfile.self, from: data) {
-                    result.append(host)
+                if let rawPtr = sqlite3_column_blob(stmt, 0) {
+                    let byteCount = Int(sqlite3_column_bytes(stmt, 0))
+                    if byteCount > 0 {
+                        let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: rawPtr), count: byteCount, deallocator: .none)
+                        if let host = try? decoder.decode(HostProfile.self, from: data) {
+                            result.append(host)
+                        }
+                    }
                 }
             }
         }
@@ -158,10 +165,14 @@ public actor LocalEventStore {
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             bindText(stmt, 1, hostId)
             while sqlite3_step(stmt) == SQLITE_ROW {
-                if let cStr = sqlite3_column_text(stmt, 0),
-                   let data = String(cString: cStr).data(using: .utf8),
-                   let conv = try? decoder.decode(ConversationItem.self, from: data) {
-                    items.append(conv)
+                if let rawPtr = sqlite3_column_blob(stmt, 0) {
+                    let byteCount = Int(sqlite3_column_bytes(stmt, 0))
+                    if byteCount > 0 {
+                        let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: rawPtr), count: byteCount, deallocator: .none)
+                        if let conv = try? decoder.decode(ConversationItem.self, from: data) {
+                            items.append(conv)
+                        }
+                    }
                 }
             }
         }
@@ -220,10 +231,14 @@ public actor LocalEventStore {
             bindText(stmt, 1, hostId)
             bindText(stmt, 2, conversationId)
             while sqlite3_step(stmt) == SQLITE_ROW {
-                if let cStr = sqlite3_column_text(stmt, 0),
-                   let data = String(cString: cStr).data(using: .utf8),
-                   let evt = try? decoder.decode(AgentEventEnvelope.self, from: data) {
-                    result.append(evt)
+                if let rawPtr = sqlite3_column_blob(stmt, 0) {
+                    let byteCount = Int(sqlite3_column_bytes(stmt, 0))
+                    if byteCount > 0 {
+                        let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: rawPtr), count: byteCount, deallocator: .none)
+                        if let evt = try? decoder.decode(AgentEventEnvelope.self, from: data) {
+                            result.append(evt)
+                        }
+                    }
                 }
             }
         }
@@ -256,10 +271,14 @@ public actor LocalEventStore {
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             bindText(stmt, 1, hostId)
             while sqlite3_step(stmt) == SQLITE_ROW {
-                if let cStr = sqlite3_column_text(stmt, 0),
-                   let data = String(cString: cStr).data(using: .utf8),
-                   let draft = try? decoder.decode(OutboxDraft.self, from: data) {
-                    drafts.append(draft)
+                if let rawPtr = sqlite3_column_blob(stmt, 0) {
+                    let byteCount = Int(sqlite3_column_bytes(stmt, 0))
+                    if byteCount > 0 {
+                        let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: rawPtr), count: byteCount, deallocator: .none)
+                        if let draft = try? decoder.decode(OutboxDraft.self, from: data) {
+                            drafts.append(draft)
+                        }
+                    }
                 }
             }
         }

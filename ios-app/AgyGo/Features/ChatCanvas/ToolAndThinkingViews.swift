@@ -2,7 +2,7 @@ import SwiftUI
 
 /// Ultra-clean single-row collapsed disclosure for an entire assistant turn's intermediate work
 /// (thinking + tool calls + file operations). Stays collapsed by default so the final answer dominates the screen.
-public struct ExecutionProcessDisclosureBar: View {
+public struct ExecutionProcessDisclosureBar: View, Equatable {
     public let thinkingText: String
     public let thinkingCompleted: Bool
     public let tools: [ToolCallRecord]
@@ -11,12 +11,25 @@ public struct ExecutionProcessDisclosureBar: View {
 
     @State private var isExpanded = false
 
+    nonisolated public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.isRunning == rhs.isRunning
+            && lhs.thinkingCompleted == rhs.thinkingCompleted
+            && lhs.thinkingText.utf8.count == rhs.thinkingText.utf8.count
+            && lhs.tools.count == rhs.tools.count
+            && lhs.tools == rhs.tools
+            && lhs.thinkingText == rhs.thinkingText
+    }
+
+    private var hasThinkingContent: Bool {
+        thinkingText.contains { !$0.isWhitespace && !$0.isNewline }
+    }
+
     private var hasProcessContent: Bool {
-        !thinkingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !tools.isEmpty
+        hasThinkingContent || !tools.isEmpty
     }
 
     private var summaryTitle: String {
-        let hasThinking = !thinkingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasThinking = hasThinkingContent
         let toolCount = tools.count
 
         if isRunning {
@@ -87,7 +100,7 @@ public struct ExecutionProcessDisclosureBar: View {
 
                 if isExpanded {
                     VStack(alignment: .leading, spacing: 8) {
-                        if !thinkingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if hasThinkingContent {
                             ThinkingDisclosureView(text: thinkingText, isCompleted: thinkingCompleted)
                         }
                         if !tools.isEmpty {

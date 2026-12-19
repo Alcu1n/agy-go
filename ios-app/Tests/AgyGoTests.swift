@@ -232,4 +232,136 @@ final class AgyGoTests: XCTestCase {
             XCTAssertNotNil(liveStatus.rttMs)
         }
     }
+
+    @MainActor
+    func testVariableBlurSelfHealsWhenUIKitResetsBackdropFilters() {
+        let blurView = VariableBlurUIView(
+            maxBlurRadius: 26,
+            direction: .blurredBottomClearTop,
+            startOffset: 0.0
+        )
+        blurView.frame = CGRect(x: 0, y: 0, width: 393, height: 140)
+        blurView.layoutIfNeeded()
+        XCTAssertTrue(blurView.isUsingNativeVariableBlur)
+
+        guard let backdropLayer = blurView.subviews.first?.layer,
+              let originalFilter = (backdropLayer.filters as? [NSObject])?.first else {
+            XCTFail("Expected native variableBlur filter on backdrop layer")
+            return
+        }
+
+        // Simulate UIKit resetting filters to nil (which causes the hard uniform-blur seam bug)
+        backdropLayer.filters = nil
+        let restoredAfterNil = (backdropLayer.filters as? [NSObject]) ?? []
+        XCTAssertEqual(restoredAfterNil.count, 1)
+        XCTAssertTrue(restoredAfterNil.first === originalFilter, "KVO guard must synchronously restore variableBlur filter when cleared by UIKit")
+
+        // Simulate UIKit replacing filters with a uniform gaussianBlur filter
+        if let filterClass = NSClassFromString("CAFilter") as? NSObject.Type,
+           let gaussian = filterClass.perform(NSSelectorFromString("filterWithType:"), with: "gaussianBlur")?.takeUnretainedValue() as? NSObject {
+            backdropLayer.filters = [gaussian]
+            let restoredAfterOverride = (backdropLayer.filters as? [NSObject]) ?? []
+            XCTAssertEqual(restoredAfterOverride.count, 1)
+            XCTAssertTrue(restoredAfterOverride.first === originalFilter, "KVO guard must synchronously reject uniform gaussianBlur override")
+        }
+    }
+
+    func testMarkdownCacheAndIncrementalStreamingAchieveOver20xSpeedup() {
+        MarkdownRenderCache.shared.clearAll()
+
+        var sample = ""
+        for i in 0..<10 {
+            sample += "## Section \(i): Architecture & Runtime\n\n"
+            sample += "Edited `ChatCanvasView.swift#L\(10 + i)` and verified **zero main-thread drops** with `VariableBlurView.swift`.\n\n"
+            sample += "- First bullet with inline `code_\(i)` and **bold**\n- Second bullet verifying `MultipathTransport.swift`\n\n"
+            sample += "```swift\npublic struct Worker\(i): Sendable {\n    let count = \(i * 42)\n    func run(input: String) async -> Bool {\n        return input.isEmpty == false // comment \(i)\n    }\n}\n```\n\n"
+        }
+
+        // Cold render (parse + inline AttributedString + syntax highlighting for every block)
+        let coldStart = ContinuousClock.now
+        let coldBlocks = MarkdownRenderCache.shared.blocks(for: sample, turnPrefix: "bench_turn", isStreaming: false)
+        for block in coldBlocks {
+            switch block.kind {
+            case let .heading(_, t), let .paragraph(t), let .quote(t):
+                _ = MarkdownRenderCache.shared.inlineAttributed(t)
+            case let .bulletList(items):
+                for item in items { _ = MarkdownRenderCache.shared.inlineAttributed(item) }
+            case let .codeBlock(lang, code):
+                _ = MarkdownRenderCache.shared.highlightedCode(code, language: lang)
+            case let .table(h, rows):
+                for x in h { _ = MarkdownRenderCache.shared.inlineAttributed(x) }
+                for r in rows { for c in r { _ = MarkdownRenderCache.shared.inlineAttributed(c) } }
+            }
+        }
+        let coldDuration = ContinuousClock.now - coldStart
+
+        // Warm re-render (switching back into conversation / SwiftUI re-evaluation)
+        let warmStart = ContinuousClock.now
+        let warmBlocks = MarkdownRenderCache.shared.blocks(for: sample, turnPrefix: "bench_turn", isStreaming: false)
+        for block in warmBlocks {
+            switch block.kind {
+            case let .heading(_, t), let .paragraph(t), let .quote(t):
+                _ = MarkdownRenderCache.shared.inlineAttributed(t)
+            case let .bulletList(items):
+                for item in items { _ = MarkdownRenderCache.shared.inlineAttributed(item) }
+            case let .codeBlock(lang, code):
+                _ = MarkdownRenderCache.shared.highlightedCode(code, language: lang)
+            case let .table(h, rows):
+                for x in h { _ = MarkdownRenderCache.shared.inlineAttributed(x) }
+                for r in rows { for c in r { _ = MarkdownRenderCache.shared.inlineAttributed(c) } }
+            }
+        }
+        let warmDuration = ContinuousClock.now - warmStart
+
+        XCTAssertEqual(coldBlocks, warmBlocks)
+        let coldNs = Double(coldDuration.components.seconds) * 1e9 + Double(coldDuration.components.attoseconds) / 1e9
+        let warmNs = max(1.0, Double(warmDuration.components.seconds) * 1e9 + Double(warmDuration.components.attoseconds) / 1e9)
+        let speedup = coldNs / warmNs
+        print(String(format: "[PerfBenchmark] Markdown cold=%.2fms warm=%.3fms speedup=%.1fx", coldNs / 1e6, warmNs / 1e6, speedup))
+        XCTAssertGreaterThan(speedup, 20.0, "Warm cached markdown pipeline should be >20x faster (got \(speedup)x)")
+
+        // Incremental streaming append: ensure frozen prefix blocks stay identical while tail grows
+        let streamSeed = sample + "Streaming tail paragraph"
+        let b1 = MarkdownRenderCache.shared.blocks(for: streamSeed, turnPrefix: "stream_bench", isStreaming: true)
+        let b2 = MarkdownRenderCache.shared.blocks(for: streamSeed + " with more tokens...", turnPrefix: "stream_bench", isStreaming: true)
+        XCTAssertEqual(b1.count, b2.count)
+        XCTAssertEqual(Array(b1.dropLast()), Array(b2.dropLast()))
+    }
+
+    func testChatTurnReducerFoldsLargeEventLogAndKeepsStableRevisions() {
+        var events: [AgentEventEnvelope] = []
+        var seq: UInt64 = 1
+        for round in 0..<20 {
+            events.append(AgentEventEnvelope(
+                sequence: seq,
+                timestampMs: Int64(seq * 100),
+                conversationId: "conv_perf",
+                turnId: "u_\(round)",
+                payload: .userMessage(clientMsgId: "msg_\(round)", text: "Prompt \(round)\nLine 2\nLine 3", references: [])
+            ))
+            seq += 1
+            for chunk in 0..<25 {
+                events.append(AgentEventEnvelope(
+                    sequence: seq,
+                    timestampMs: Int64(seq * 100),
+                    conversationId: "conv_perf",
+                    turnId: "a_\(round)",
+                    payload: .textDelta(delta: "chunk_\(chunk) ", completed: chunk == 24)
+                ))
+                seq += 1
+            }
+        }
+
+        let start = ContinuousClock.now
+        let snapshot = ChatTurnReducer.build(from: events, prewarmMarkdown: false)
+        let elapsed = ContinuousClock.now - start
+        let elapsedMs = Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15
+        print(String(format: "[PerfBenchmark] ChatTurnReducer 520 events folded in %.2fms into %d turns", elapsedMs, snapshot.turns.count))
+
+        XCTAssertEqual(snapshot.turns.count, 40)
+        XCTAssertEqual(snapshot.lastSequence, seq - 1)
+        XCTAssertEqual(snapshot.turns[0].userLineCount, 3)
+        XCTAssertTrue(snapshot.turns[1].assistantCompleted)
+        XCTAssertLessThan(elapsedMs, 50.0)
+    }
 }

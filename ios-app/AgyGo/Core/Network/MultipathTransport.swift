@@ -110,6 +110,7 @@ public final class MultipathTransport {
     private let monitorQueue = DispatchQueue(label: "com.agygo.transport.monitor")
     private var activeHost: HostProfile?
     private var onPathRecovered: (@MainActor () async -> Void)?
+    private var cachedPinnedSession: (key: String, session: URLSession)?
 
     public init() {
         let savedMode = UserDefaults.standard.string(forKey: Self.connectionModeKey)
@@ -210,10 +211,22 @@ public final class MultipathTransport {
     }
 
     public func makePinnedSession(for host: HostProfile?, forceEmbeddedTailscale: Bool = false) -> URLSession {
+        let useEmbedded = forceEmbeddedTailscale || status.track == .tailscaleEmbedded
+        let routeTag = useEmbedded
+            ? "emb:\(embeddedTailscale.loopbackConfig?.ip ?? ""):\(embeddedTailscale.loopbackConfig?.port ?? 0)"
+            : (usingE2EERelay ? "relay" : "direct")
+        let key = "\(host?.hostId ?? "")|\(host?.spkiSha256 ?? "")|\(routeTag)"
+
+        if let existing = cachedPinnedSession, existing.key == key {
+            return existing.session
+        }
+
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 18
         config.waitsForConnectivity = false
-        if forceEmbeddedTailscale || status.track == .tailscaleEmbedded {
+        config.httpMaximumConnectionsPerHost = 12
+        config.urlCache = nil
+        if useEmbedded {
             config.connectionProxyDictionary = [:]
             _ = embeddedTailscale.applyProxy(to: config)
         } else if !usingE2EERelay {
@@ -222,7 +235,12 @@ public final class MultipathTransport {
             config.connectionProxyDictionary = [:]
         }
         let delegate = AgyPinnedSessionDelegate(pinnedSpkiSha256: host?.spkiSha256)
-        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        if let old = cachedPinnedSession {
+            old.session.finishTasksAndInvalidate()
+        }
+        cachedPinnedSession = (key: key, session: session)
+        return session
     }
 
     public func makeEmbeddedTailscaleSession(pinnedSpkiSha256: String? = nil, timeout: TimeInterval = 12) -> URLSession? {
@@ -241,6 +259,7 @@ public final class MultipathTransport {
     public func selectBestTrack(for host: HostProfile) async -> TransportStatus {
         self.activeHost = host
         let directSession = makeDirectSession(for: host)
+        defer { directSession.finishTasksAndInvalidate() }
 
         // 1. Try LAN Wi-Fi when mode is Auto or Wi-Fi Only
         if connectionMode == .auto || connectionMode == .wifiOnly {
@@ -296,6 +315,7 @@ public final class MultipathTransport {
            let relayStr = host.relayUrl, !relayStr.isEmpty,
            let relayURL = URL(string: relayStr) {
             let publicSession = makePublicInternetSession(for: host)
+            defer { publicSession.finishTasksAndInvalidate() }
             if case let .success(rtt) = await probeHealth(baseURL: relayURL, session: publicSession, timeout: 3.5) {
                 self.activeBaseURL = relayURL
                 self.usingE2EERelay = true
@@ -450,6 +470,7 @@ public final class MultipathTransport {
               let embeddedSession = makeEmbeddedTailscaleSession(pinnedSpkiSha256: host.spkiSha256, timeout: 8.5) else {
             return (nil, nil, "内置 Tailscale 尚未登录，请先点击「登录 Tailscale」或切换为「官方 App 模式」")
         }
+        defer { embeddedSession.finishTasksAndInvalidate() }
 
         // Resolve MagicDNS or hostname to raw 100.x IPv4 from live peer table so SOCKS5 never stalls on iOS DNS
         let resolvedIPv4 = embeddedTailscale.resolvePeerIPv4(for: tsHost)

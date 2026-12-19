@@ -58,76 +58,15 @@ public struct ChatCanvasView: View {
             AgyTheme.canvas
                 .ignoresSafeArea(.container, edges: .all)
 
-            // Full-bleed edge-to-edge message stream (physical top 0pt -> physical bottom 0pt)
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 20) {
-                        if store.turns.isEmpty && !store.activeRunState.isActive {
-                            emptyConversationHero
-                        } else {
-                            ForEach(store.turns) { turn in
-                                ChatTurnView(
-                                    turn: turn,
-                                    isStreaming: store.activeRunState == .running && turn.id == store.turns.last?.id,
-                                    onOpenFile: { path in
-                                        dismissKeyboard()
-                                        store.openFilePreview(path: path)
-                                    }
-                                )
-                                .id(turn.id)
-                            }
-
-                            if store.activeRunState == .running {
-                                LiveExecutionPulseCard(
-                                    focusText: store.activeFocusText,
-                                    modelLabel: "\(shortModelName(store.selectedModel)) · \(store.selectedEffort)",
-                                    startedAt: store.activeRunStartedAt ?? Date()
-                                )
-                                .transition(.opacity.combined(with: .move(edge: .bottom)))
-                                .id("LIVE_PULSE")
-                            }
-                        }
-
-                        Color.clear.frame(height: 16).id("BOTTOM_ANCHOR")
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, topContentClearance)
-                    .padding(.bottom, (store.pendingApproval != nil ? 275 : 142) + composerBottomPad)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        dismissKeyboard()
-                    }
-                }
-                .environment(\.openURL, OpenURLAction { url in
-                    if store.handleFilePreviewURL(url) {
-                        dismissKeyboard()
-                        return .handled
-                    }
-                    return .systemAction
-                })
-                .ignoresSafeArea(.container, edges: .all)
-                .scrollDismissesKeyboard(.interactively)
-                .onChange(of: store.turns.count) { _, _ in
-                    if !userScrolledUp {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
-                        }
-                    }
-                }
-                .onChange(of: store.turns.last?.assistantMarkdown.count ?? 0) { _, _ in
-                    if !userScrolledUp {
-                        proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
-                    }
-                }
-                .onChange(of: store.activeRunState) { _, newState in
-                    if newState == .running {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
-                        }
-                    }
-                }
-            }
+            // Full-bleed edge-to-edge message stream isolated from composer typing / keyboard focus invalidations
+            ChatMessageStreamView(
+                store: store,
+                topContentClearance: topContentClearance,
+                bottomContentClearance: (store.pendingApproval != nil ? 275 : 142) + composerBottomPad,
+                userScrolledUp: $userScrolledUp,
+                onDismissKeyboard: { dismissKeyboard() },
+                emptyHero: { emptyConversationHero }
+            )
 
             // Floating Top Edge: Pure optical Variable Gaussian Blur + Liquid Glass header controls
             VStack(spacing: 0) {
@@ -137,6 +76,7 @@ public struct ChatCanvasView: View {
                         direction: .blurredTopClearBottom,
                         startOffset: 0.0
                     )
+                    .equatable()
                     .frame(height: topContentClearance + 16)
                     .allowsHitTesting(false)
 
@@ -163,6 +103,7 @@ public struct ChatCanvasView: View {
                 direction: .blurredBottomClearTop,
                 startOffset: 0.0
             )
+            .equatable()
             .frame(height: bottomBlurHeight)
             .ignoresSafeArea(.container, edges: .bottom)
             .allowsHitTesting(false)
@@ -807,16 +748,126 @@ private struct LiveExecutionPulseCard: View {
     }
 }
 
+// MARK: - Isolated High-FPS Message Stream (Zero Invalidation from Composer Typing)
+
+private struct ChatMessageStreamView<EmptyHero: View>: View {
+    @Bindable var store: AgyAppStore
+    let topContentClearance: CGFloat
+    let bottomContentClearance: CGFloat
+    @Binding var userScrolledUp: Bool
+    let onDismissKeyboard: () -> Void
+    @ViewBuilder let emptyHero: () -> EmptyHero
+
+    @State private var lastAutoScrollAt: ContinuousClock.Instant = .now - .seconds(1)
+
+    private func shortModelName(_ name: String) -> String {
+        if name.contains("Neon") { return "Neon" }
+        if name.contains("Carbon") { return "Carbon" }
+        if name.contains("Hydrogen") { return "Hydrogen" }
+        if name.contains("Helium") { return "Helium" }
+        return String(name.prefix(12))
+    }
+
+    var body: some View {
+        let lastTurnId = store.turns.last?.id
+        let isRunning = store.activeRunState == .running
+
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 20) {
+                    if store.turns.isEmpty && !store.activeRunState.isActive {
+                        emptyHero()
+                    } else {
+                        ForEach(store.turns) { turn in
+                            ChatTurnView(
+                                turn: turn,
+                                isStreaming: isRunning && turn.id == lastTurnId,
+                                onOpenFile: { path in
+                                    onDismissKeyboard()
+                                    store.openFilePreview(path: path)
+                                }
+                            )
+                            .equatable()
+                            .id(turn.id)
+                        }
+
+                        if isRunning {
+                            LiveExecutionPulseCard(
+                                focusText: store.activeFocusText,
+                                modelLabel: "\(shortModelName(store.selectedModel)) · \(store.selectedEffort)",
+                                startedAt: store.activeRunStartedAt ?? Date()
+                            )
+                            .transition(.opacity.combined(with: .move(edge: .bottom)))
+                            .id("LIVE_PULSE")
+                        }
+                    }
+
+                    Color.clear.frame(height: 16).id("BOTTOM_ANCHOR")
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, topContentClearance)
+                .padding(.bottom, bottomContentClearance)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    onDismissKeyboard()
+                }
+            }
+            .environment(\.openURL, OpenURLAction { url in
+                if store.handleFilePreviewURL(url) {
+                    onDismissKeyboard()
+                    return .handled
+                }
+                return .systemAction
+            })
+            .ignoresSafeArea(.container, edges: .all)
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: store.activeConversationId) { _, _ in
+                userScrolledUp = false
+            }
+            .onChange(of: store.turns.count) { _, _ in
+                if !userScrolledUp {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                    }
+                    lastAutoScrollAt = .now
+                }
+            }
+            // O(1) revision check (replaces O(N) String.count grapheme scan) + 90ms scroll throttle
+            .onChange(of: store.turns.last?.revision ?? 0) { _, _ in
+                guard !userScrolledUp else { return }
+                let now = ContinuousClock.now
+                if (now - lastAutoScrollAt) >= .milliseconds(90) {
+                    lastAutoScrollAt = now
+                    proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                }
+            }
+            .onChange(of: store.activeRunState) { _, newState in
+                if newState == .running && !userScrolledUp {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                    }
+                    lastAutoScrollAt = .now
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Refined Turn View (Satin Graphite User Bubble with Clickable File Refs + Editorial Assistant Flow)
 
-private struct ChatTurnView: View {
+private struct ChatTurnView: View, Equatable {
     let turn: ChatTurn
     let isStreaming: Bool
     let onOpenFile: (String) -> Void
     @State private var isUserTextExpanded = false
 
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.turn == rhs.turn && lhs.isStreaming == rhs.isStreaming
+    }
+
     private var isLongUserMessage: Bool {
-        turn.userText.count > 260 || turn.userText.components(separatedBy: "\n").count > 6
+        turn.isLongUserMessage
     }
 
     var body: some View {
@@ -871,7 +922,7 @@ private struct ChatTurnView: View {
                                 AgyHaptics.lightTap()
                             } label: {
                                 HStack(spacing: 4) {
-                                    Text(isUserTextExpanded ? "收起" : "展开全部 (\(turn.userText.components(separatedBy: "\n").count) 行)")
+                                    Text(isUserTextExpanded ? "收起" : "展开全部 (\(turn.userLineCount) 行)")
                                         .font(.system(size: 11.5, weight: .medium))
                                     Image(systemName: isUserTextExpanded ? "chevron.up" : "chevron.down")
                                         .font(.system(size: 9.5, weight: .semibold))
@@ -903,6 +954,7 @@ private struct ChatTurnView: View {
                     isRunning: isStreaming,
                     onOpenFile: onOpenFile
                 )
+                .equatable()
 
                 if !turn.assistantMarkdown.isEmpty || isStreaming {
                     StreamingMarkdownView(
@@ -910,6 +962,7 @@ private struct ChatTurnView: View {
                         turnId: turn.id,
                         isStreaming: isStreaming && !turn.assistantCompleted
                     )
+                    .equatable()
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

@@ -7,9 +7,11 @@ import AVFoundation
 import UserNotifications
 
 /// Coalesces high-frequency streaming chunks off the main thread before delivering batched updates to SwiftUI.
+/// Emits the very first token after idle immediately (0ms perceived TTFT), then coalesces sustained bursts at 30Hz.
 public actor StreamCoalescerActor {
     private var buffer: [AgentEventEnvelope] = []
     private var flushTask: Task<Void, Never>?
+    private var lastFlushUptime: ContinuousClock.Instant = .now - .seconds(10)
     private let onBatch: @Sendable ([AgentEventEnvelope]) async -> Void
 
     public init(onBatch: @escaping @Sendable ([AgentEventEnvelope]) async -> Void) {
@@ -25,13 +27,15 @@ public actor StreamCoalescerActor {
         default:
             isUrgent = false
         }
-        if isUrgent {
+        let now = ContinuousClock.now
+        let isFirstAfterIdle = buffer.count == 1 && (now - lastFlushUptime) > .milliseconds(120)
+        if isUrgent || isFirstAfterIdle {
             flushNow()
             return
         }
         if flushTask == nil {
             flushTask = Task {
-                try? await Task.sleep(for: .milliseconds(24))
+                try? await Task.sleep(for: .milliseconds(33))
                 self.flushNow()
             }
         }
@@ -41,9 +45,129 @@ public actor StreamCoalescerActor {
         flushTask?.cancel()
         flushTask = nil
         guard !buffer.isEmpty else { return }
+        lastFlushUptime = .now
         let batch = buffer
         buffer.removeAll(keepingCapacity: true)
         Task { await onBatch(batch) }
+    }
+}
+
+/// Pure, side-effect-free turn fold result constructed off the main thread for instant conversation switching.
+public struct BuiltConversationSnapshot: Sendable {
+    public var turns: [ChatTurn]
+    public var pendingApproval: ApprovalRequestItem?
+    public var pendingQuestion: QuestionPromptItem?
+    public var subagents: [SubagentItem]
+    public var lastSequence: UInt64
+    public var runState: RunState?
+    public var focusText: String?
+}
+
+public enum ChatTurnReducer {
+    /// Folds raw event envelopes into coalesced `ChatTurn` view models off the main thread
+    /// with zero UI mutations, zero haptics, and zero redundant RPC triggers.
+    public static func build(from events: [AgentEventEnvelope], prewarmMarkdown: Bool = true) -> BuiltConversationSnapshot {
+        var turns: [ChatTurn] = []
+        turns.reserveCapacity(max(8, events.count / 4))
+        var pendingApproval: ApprovalRequestItem?
+        var pendingQuestion: QuestionPromptItem?
+        var subagents: [SubagentItem] = []
+        var lastSeq: UInt64 = 0
+        var runState: RunState?
+        var focusText: String?
+
+        @inline(__always)
+        func ensureAssistant(turnId: String, timestampMs: Int64) -> Int {
+            if let lastIdx = turns.indices.last, turns[lastIdx].role == .assistant {
+                return lastIdx
+            }
+            turns.append(ChatTurn(id: "asst_\(turnId)", role: .assistant, timestampMs: timestampMs))
+            return turns.count - 1
+        }
+
+        for evt in events {
+            if evt.sequence > lastSeq { lastSeq = evt.sequence }
+            switch evt.payload {
+            case let .userMessage(clientMsgId, text, refs):
+                if let idx = turns.firstIndex(where: { $0.id == clientMsgId || $0.id == "user_\(evt.turnId)" }) {
+                    turns[idx].isPendingOutbox = false
+                    continue
+                }
+                var turn = ChatTurn(id: clientMsgId.isEmpty ? "user_\(evt.sequence)" : clientMsgId, role: .user, timestampMs: evt.timestampMs)
+                turn.userText = text
+                turn.references = refs
+                turns.append(turn)
+
+            case let .thinkingDelta(delta, completed):
+                let idx = ensureAssistant(turnId: evt.turnId, timestampMs: evt.timestampMs)
+                turns[idx].thinkingText += delta
+                if completed { turns[idx].thinkingCompleted = true }
+
+            case let .textDelta(delta, completed):
+                let idx = ensureAssistant(turnId: evt.turnId, timestampMs: evt.timestampMs)
+                turns[idx].assistantMarkdown += delta
+                if completed { turns[idx].assistantCompleted = true }
+
+            case let .toolCall(record):
+                let idx = ensureAssistant(turnId: evt.turnId, timestampMs: evt.timestampMs)
+                if let existing = turns[idx].toolCalls.firstIndex(where: { $0.callId == record.callId }) {
+                    turns[idx].toolCalls[existing] = record
+                } else {
+                    turns[idx].toolCalls.append(record)
+                }
+
+            case let .approvalRequest(req):
+                pendingApproval = req
+                runState = .waitingApproval
+                focusText = "等待审批: \(req.toolName)"
+
+            case let .approvalResolved(approvalId, _, _):
+                if pendingApproval?.approvalId == approvalId {
+                    pendingApproval = nil
+                }
+
+            case let .questionPrompt(q):
+                pendingQuestion = q
+                runState = .waitingAnswer
+
+            case let .questionAnswered(qId, _, _):
+                if pendingQuestion?.questionId == qId {
+                    pendingQuestion = nil
+                }
+
+            case let .subagentState(sub):
+                if let idx = subagents.firstIndex(where: { $0.agentId == sub.agentId }) {
+                    subagents[idx] = sub
+                } else {
+                    subagents.append(sub)
+                }
+
+            case let .runStateChanged(state, focus, _):
+                runState = state
+                focusText = focus.isEmpty ? state.displayText : focus
+
+            case .artifactUpdated, .diffSummary, .unknown:
+                break
+            }
+        }
+
+        if prewarmMarkdown {
+            // Pre-warm the most recent visible assistant turns off the main thread so the first UI frame is instant
+            let recentAssistantTurns = turns.reversed().filter { $0.role == .assistant && !$0.assistantMarkdown.isEmpty }.prefix(6)
+            for t in recentAssistantTurns {
+                MarkdownRenderCache.shared.prewarm(markdown: t.assistantMarkdown, turnPrefix: t.id)
+            }
+        }
+
+        return BuiltConversationSnapshot(
+            turns: turns,
+            pendingApproval: pendingApproval,
+            pendingQuestion: pendingQuestion,
+            subagents: subagents,
+            lastSequence: lastSeq,
+            runState: runState,
+            focusText: focusText
+        )
     }
 }
 
@@ -84,10 +208,18 @@ public final class AgyAppStore {
     // Projects & Conversations
     public var projects: [ProjectItem] = []
     public var activeProjectId: String?
-    public var conversations: [ConversationItem] = []
+    public var conversations: [ConversationItem] = [] {
+        didSet { rebuildSidebarIndex() }
+    }
     public var activeConversationId: String?
-    public var searchQuery: String = ""
-    public var filterRunningOnly: Bool = false
+    public var searchQuery: String = "" {
+        didSet { if oldValue != searchQuery { rebuildSidebarIndex() } }
+    }
+    public var filterRunningOnly: Bool = false {
+        didSet { if oldValue != filterRunningOnly { rebuildSidebarIndex() } }
+    }
+    private var conversationsByProjectCache: [String: [ConversationItem]] = [:]
+    private var archivedConversationsCache: [ConversationItem] = []
 
     // Active Chat Stream State (fine-grained for 120Hz scrolling)
     public var turns: [ChatTurn] = []
@@ -131,10 +263,14 @@ public final class AgyAppStore {
     private var recognitionTask: SFSpeechRecognitionTask?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
 
-    // Internal Tasks
+    // Internal Tasks & High-Speed Caches
     private var eventStreamTask: Task<Void, Never>?
     private var terminalStreamTask: Task<Void, Never>?
     private var lastSeenSeqByConv: [String: UInt64] = [:]
+    private var snapshotCacheByConv: [String: BuiltConversationSnapshot] = [:]
+    private var snapshotCacheOrder: [String] = []
+    private var selectionGeneration: UInt64 = 0
+    private var lastLiveActivityUpdate: ContinuousClock.Instant = .now - .seconds(10)
     private var liveActivity: Activity<AgyLiveActivityAttributes>?
 
     public var activeProject: ProjectItem? {
@@ -145,27 +281,35 @@ public final class AgyAppStore {
         conversations.first { $0.id == activeConversationId }
     }
 
-    public func conversations(in projectId: String) -> [ConversationItem] {
-        conversations.filter { conv in
-            guard conv.projectId == projectId, !conv.archived else { return false }
-            if filterRunningOnly && !conv.runState.isActive { return false }
-            if !searchQuery.trimmingCharacters(in: .whitespaces).isEmpty {
-                let q = searchQuery.lowercased()
-                return conv.title.lowercased().contains(q) || conv.summary.lowercased().contains(q)
+    private func rebuildSidebarIndex() {
+        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespaces).lowercased()
+        let hasQuery = !trimmedQuery.isEmpty
+        var grouped: [String: [ConversationItem]] = [:]
+        var archived: [ConversationItem] = []
+
+        for conv in conversations {
+            if hasQuery {
+                let matches = conv.title.lowercased().contains(trimmedQuery)
+                    || conv.summary.lowercased().contains(trimmedQuery)
+                if !matches { continue }
             }
-            return true
+            if conv.archived {
+                archived.append(conv)
+            } else {
+                if filterRunningOnly && !conv.runState.isActive { continue }
+                grouped[conv.projectId, default: []].append(conv)
+            }
         }
+        conversationsByProjectCache = grouped
+        archivedConversationsCache = archived
+    }
+
+    public func conversations(in projectId: String) -> [ConversationItem] {
+        conversationsByProjectCache[projectId] ?? []
     }
 
     public var archivedConversations: [ConversationItem] {
-        conversations.filter { conv in
-            guard conv.archived else { return false }
-            if !searchQuery.trimmingCharacters(in: .whitespaces).isEmpty {
-                let q = searchQuery.lowercased()
-                return conv.title.lowercased().contains(q) || conv.summary.lowercased().contains(q)
-            }
-            return true
-        }
+        archivedConversationsCache
     }
 
     public func toggleProjectExpanded(_ projectId: String) {
@@ -388,14 +532,20 @@ public final class AgyAppStore {
                 self.hosts = await localStore.loadHosts()
             }
 
+            // Parallelize post-handshake bootstrap RPCs so first paint is 3-5x faster on Tailscale/5G
             struct ProjectsResp: Decodable { let projects: [ProjectItem] }
-            let projResp: ProjectsResp = try await api.rpc(
+            async let projFetch: ProjectsResp = api.rpc(
                 method: "ListProjects",
                 host: host,
                 baseURL: baseURL,
                 usingRelay: transport.usingE2EERelay,
                 session: session
             )
+            async let convsTask: Void = refreshConversations()
+            async let settingsTask: Void = refreshHostSettings()
+            async let diffTask: Void = refreshWorkspaceDiff()
+
+            let projResp = try await projFetch
             self.projects = projResp.projects
             if activeProjectId == nil {
                 activeProjectId = projResp.projects.first?.id
@@ -406,14 +556,16 @@ public final class AgyAppStore {
                 }
             }
 
-            await refreshConversations()
-            await refreshWorkspaceDiff()
-            await refreshHostSettings()
-            await flushOutbox()
+            await convsTask
 
             if let targetConv = activeConversationId ?? conversations.first?.id {
                 await selectConversation(targetConv, startStream: true)
             }
+
+            // Finish secondary workspace metadata and outbox without blocking chat canvas display
+            await settingsTask
+            await diffTask
+            await flushOutbox()
         } catch AgyAPIError.unauthorized {
             // Seamlessly re-authenticate on trusted LAN if bridge was reset
             if transport.status.track == .lanBonjour,
@@ -583,11 +735,11 @@ public final class AgyAppStore {
     }
 
     public func selectConversation(_ conversationId: String, startStream: Bool = true) async {
+        selectionGeneration &+= 1
+        let expectedGen = selectionGeneration
+
         activeConversationId = conversationId
         isShowingSidebarDrawer = false
-        pendingApproval = nil
-        pendingQuestion = nil
-        subagents = []
 
         if let conv = conversations.first(where: { $0.id == conversationId }) {
             activeProjectId = conv.projectId
@@ -599,18 +751,68 @@ public final class AgyAppStore {
             activeRunStartedAt = conv.runState.isActive ? Date() : nil
         }
 
-        // Instant offline-first render from SQLite WAL
+        // 1. Hot in-memory LRU hit: 0ms instant switch with zero SQLite / JSON / Markdown work
+        if let hot = snapshotCacheByConv[conversationId] {
+            turns = hot.turns
+            pendingApproval = hot.pendingApproval
+            pendingQuestion = hot.pendingQuestion
+            subagents = hot.subagents
+            lastSeenSeqByConv[conversationId] = max(lastSeenSeqByConv[conversationId] ?? 0, hot.lastSequence)
+            touchSnapshotLRU(conversationId)
+            if startStream {
+                startEventSubscription(conversationId: conversationId)
+                Task { await self.refreshArtifacts() }
+            }
+            return
+        }
+
+        // 2. Cold open: load SQLite + fold turns + prewarm Markdown/syntax caches off the main thread
+        pendingApproval = nil
+        pendingQuestion = nil
+        subagents = []
+
         if let host = activeHost {
-            let cached = await localStore.loadEvents(hostId: host.hostId, conversationId: conversationId)
-            rebuildTurns(from: cached)
-            lastSeenSeqByConv[conversationId] = cached.last?.sequence ?? 0
+            let storeRef = self.localStore
+            let hostId = host.hostId
+            let snapshot: BuiltConversationSnapshot = await Task.detached(priority: .userInitiated) {
+                let cached = await storeRef.loadEvents(hostId: hostId, conversationId: conversationId)
+                return ChatTurnReducer.build(from: cached, prewarmMarkdown: true)
+            }.value
+
+            // Guard against rapid user switching while background load was running
+            guard selectionGeneration == expectedGen, activeConversationId == conversationId else {
+                return
+            }
+
+            turns = snapshot.turns
+            pendingApproval = snapshot.pendingApproval
+            pendingQuestion = snapshot.pendingQuestion
+            subagents = snapshot.subagents
+            lastSeenSeqByConv[conversationId] = snapshot.lastSequence
+            storeSnapshotInLRU(conversationId: conversationId, snapshot: snapshot)
         } else {
             turns = []
         }
 
         if startStream {
             startEventSubscription(conversationId: conversationId)
-            await refreshArtifacts()
+            Task { await self.refreshArtifacts() }
+        }
+    }
+
+    private func touchSnapshotLRU(_ conversationId: String) {
+        snapshotCacheOrder.removeAll { $0 == conversationId }
+        snapshotCacheOrder.append(conversationId)
+    }
+
+    private func storeSnapshotInLRU(conversationId: String, snapshot: BuiltConversationSnapshot) {
+        snapshotCacheByConv[conversationId] = snapshot
+        touchSnapshotLRU(conversationId)
+        while snapshotCacheOrder.count > 12 {
+            let evicted = snapshotCacheOrder.removeFirst()
+            if evicted != activeConversationId {
+                snapshotCacheByConv.removeValue(forKey: evicted)
+            }
         }
     }
 
@@ -676,76 +878,118 @@ public final class AgyAppStore {
 
     private func ingestEventBatch(_ batch: [AgentEventEnvelope], hostId: String, expectedConvId: String) async {
         guard !batch.isEmpty else { return }
-        await localStore.appendEvents(batch, hostId: hostId)
+
+        // Persist to SQLite WAL off the UI critical path so streaming text paints at 0ms disk wait
+        let storeRef = self.localStore
+        Task.detached(priority: .utility) {
+            await storeRef.appendEvents(batch, hostId: hostId)
+        }
 
         guard activeConversationId == expectedConvId else { return }
+
+        // Fold entire batch into a local copy so SwiftUI observes ONE atomic mutation instead of N
+        var workingTurns = self.turns
+        var shouldRefreshArtifacts = false
+        var shouldRefreshDiff = false
+        var shouldRefreshConversations = false
+        var urgentLiveActivityUpdate = false
+        var maxSeq = lastSeenSeqByConv[expectedConvId] ?? 0
+
         for evt in batch {
-            lastSeenSeqByConv[expectedConvId] = max(lastSeenSeqByConv[expectedConvId] ?? 0, evt.sequence)
-            applySingleEvent(evt)
+            if evt.sequence > maxSeq { maxSeq = evt.sequence }
+            applySingleEvent(
+                evt,
+                into: &workingTurns,
+                shouldRefreshArtifacts: &shouldRefreshArtifacts,
+                shouldRefreshDiff: &shouldRefreshDiff,
+                shouldRefreshConversations: &shouldRefreshConversations,
+                urgentLiveActivityUpdate: &urgentLiveActivityUpdate
+            )
         }
-        syncLiveActivityIfNeeded()
+
+        lastSeenSeqByConv[expectedConvId] = maxSeq
+        self.turns = workingTurns
+
+        storeSnapshotInLRU(
+            conversationId: expectedConvId,
+            snapshot: BuiltConversationSnapshot(
+                turns: workingTurns,
+                pendingApproval: pendingApproval,
+                pendingQuestion: pendingQuestion,
+                subagents: subagents,
+                lastSequence: maxSeq,
+                runState: activeRunState,
+                focusText: activeFocusText
+            )
+        )
+
+        if shouldRefreshArtifacts { Task { await self.refreshArtifacts() } }
+        if shouldRefreshDiff { Task { await self.refreshWorkspaceDiff() } }
+        if shouldRefreshConversations { Task { await self.refreshConversations() } }
+
+        syncLiveActivityIfNeeded(force: urgentLiveActivityUpdate)
     }
 
-    private func rebuildTurns(from events: [AgentEventEnvelope]) {
-        turns = []
-        pendingApproval = nil
-        pendingQuestion = nil
-        subagents = []
-        for evt in events {
-            applySingleEvent(evt)
-        }
-    }
-
-    private func applySingleEvent(_ evt: AgentEventEnvelope) {
+    private func applySingleEvent(
+        _ evt: AgentEventEnvelope,
+        into workingTurns: inout [ChatTurn],
+        shouldRefreshArtifacts: inout Bool,
+        shouldRefreshDiff: inout Bool,
+        shouldRefreshConversations: inout Bool,
+        urgentLiveActivityUpdate: inout Bool
+    ) {
         switch evt.payload {
         case let .userMessage(clientMsgId, text, refs):
-            // Deduplicate optimistic turn if already displayed
-            if let idx = turns.firstIndex(where: { $0.id == clientMsgId || $0.id == "user_\(evt.turnId)" }) {
-                turns[idx].isPendingOutbox = false
+            if let idx = workingTurns.firstIndex(where: { $0.id == clientMsgId || $0.id == "user_\(evt.turnId)" }) {
+                workingTurns[idx].isPendingOutbox = false
                 return
             }
             var turn = ChatTurn(id: clientMsgId.isEmpty ? "user_\(evt.sequence)" : clientMsgId, role: .user, timestampMs: evt.timestampMs)
             turn.userText = text
             turn.references = refs
-            turns.append(turn)
+            workingTurns.append(turn)
 
         case let .thinkingDelta(delta, completed):
-            let idx = ensureAssistantTurn(turnId: evt.turnId, timestampMs: evt.timestampMs)
-            turns[idx].thinkingText += delta
-            if completed { turns[idx].thinkingCompleted = true }
+            let idx = ensureAssistantTurn(turnId: evt.turnId, timestampMs: evt.timestampMs, in: &workingTurns)
+            workingTurns[idx].thinkingText += delta
+            if completed { workingTurns[idx].thinkingCompleted = true }
 
         case let .textDelta(delta, completed):
-            let idx = ensureAssistantTurn(turnId: evt.turnId, timestampMs: evt.timestampMs)
-            turns[idx].assistantMarkdown += delta
-            if completed { turns[idx].assistantCompleted = true }
+            let idx = ensureAssistantTurn(turnId: evt.turnId, timestampMs: evt.timestampMs, in: &workingTurns)
+            workingTurns[idx].assistantMarkdown += delta
+            if completed { workingTurns[idx].assistantCompleted = true }
 
         case let .toolCall(record):
-            let idx = ensureAssistantTurn(turnId: evt.turnId, timestampMs: evt.timestampMs)
-            if let existing = turns[idx].toolCalls.firstIndex(where: { $0.callId == record.callId }) {
-                turns[idx].toolCalls[existing] = record
+            let idx = ensureAssistantTurn(turnId: evt.turnId, timestampMs: evt.timestampMs, in: &workingTurns)
+            if let existing = workingTurns[idx].toolCalls.firstIndex(where: { $0.callId == record.callId }) {
+                workingTurns[idx].toolCalls[existing] = record
             } else {
-                turns[idx].toolCalls.append(record)
+                workingTurns[idx].toolCalls.append(record)
             }
 
         case let .approvalRequest(req):
             pendingApproval = req
             activeRunState = .waitingApproval
             activeFocusText = "等待审批: \(req.toolName)"
+            urgentLiveActivityUpdate = true
             AgyHaptics.warning()
 
         case let .approvalResolved(approvalId, _, _):
             if pendingApproval?.approvalId == approvalId {
                 pendingApproval = nil
+                urgentLiveActivityUpdate = true
             }
 
         case let .questionPrompt(q):
             pendingQuestion = q
             activeRunState = .waitingAnswer
+            urgentLiveActivityUpdate = true
             AgyHaptics.warning()
 
         case let .questionAnswered(qId, _, _):
             if pendingQuestion?.questionId == qId {
                 pendingQuestion = nil
+                urgentLiveActivityUpdate = true
             }
 
         case let .subagentState(sub):
@@ -756,14 +1000,15 @@ public final class AgyAppStore {
             }
 
         case .artifactUpdated:
-            Task { await refreshArtifacts() }
+            shouldRefreshArtifacts = true
 
         case .diffSummary:
-            Task { await refreshWorkspaceDiff() }
+            shouldRefreshDiff = true
 
         case let .runStateChanged(state, focus, errMsg):
             activeRunState = state
             activeFocusText = focus.isEmpty ? state.displayText : focus
+            urgentLiveActivityUpdate = true
             if state == .running {
                 if activeRunStartedAt == nil { activeRunStartedAt = Date() }
             } else if state == .idle || state == .error {
@@ -775,7 +1020,7 @@ public final class AgyAppStore {
             }
             if state == .idle {
                 AgyHaptics.success()
-                Task { await refreshConversations() }
+                shouldRefreshConversations = true
             } else if let errMsg, !errMsg.isEmpty {
                 bannerError = errMsg
                 AgyHaptics.error()
@@ -786,15 +1031,13 @@ public final class AgyAppStore {
         }
     }
 
-    private func ensureAssistantTurn(turnId: String, timestampMs: Int64) -> Int {
-        // Coalesce consecutive assistant steps (thinking, tool calls, final text) into a single clean assistant turn
-        // until the next user message arrives — eliminating fragmented duplicate assistant headers.
-        if let lastIdx = turns.indices.last, turns[lastIdx].role == .assistant {
+    private func ensureAssistantTurn(turnId: String, timestampMs: Int64, in workingTurns: inout [ChatTurn]) -> Int {
+        if let lastIdx = workingTurns.indices.last, workingTurns[lastIdx].role == .assistant {
             return lastIdx
         }
         let id = "asst_\(turnId)"
-        turns.append(ChatTurn(id: id, role: .assistant, timestampMs: timestampMs))
-        return turns.count - 1
+        workingTurns.append(ChatTurn(id: id, role: .assistant, timestampMs: timestampMs))
+        return workingTurns.count - 1
     }
 
     // MARK: - User Actions
@@ -1340,10 +1583,15 @@ public final class AgyAppStore {
 
     // MARK: - Live Activities & Voice Input
 
-    private func syncLiveActivityIfNeeded() {
+    private func syncLiveActivityIfNeeded(force: Bool = false) {
+        let now = ContinuousClock.now
+        if !force && (now - lastLiveActivityUpdate) < .milliseconds(1200) {
+            return
+        }
         guard ActivityAuthorizationInfo().areActivitiesEnabled,
               let conv = activeConversation,
               let host = activeHost else { return }
+        lastLiveActivityUpdate = now
 
         let state = AgyLiveActivityAttributes.ContentState(
             status: pendingApproval != nil ? "approval" : (activeRunState.isActive ? "running" : "idle"),

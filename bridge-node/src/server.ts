@@ -684,21 +684,29 @@ export class AgyBridgeServer {
     conversationId: string,
     afterSequence: number
   ): void {
+    // Disable Nagle's algorithm so every streamed token flushes over LAN/Tailscale with 0ms TCP buffering delay
+    req.socket?.setNoDelay(true);
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive"
     });
-    res.write(`: connected\n\n`);
 
-    // Immediately load real desktop transcript.jsonl history when opening a desktop-synced conversation
+    // Immediately load incremental desktop transcript.jsonl history when opening a desktop-synced conversation
     this.adapter.syncTranscriptForConversation(conversationId);
 
     const backlog = this.store.getEventsAfter(conversationId, afterSequence);
     let lastSent = afterSequence;
-    for (const evt of backlog) {
-      res.write(`id: ${evt.sequence}\nevent: agent_event\ndata: ${JSON.stringify(evt)}\n\n`);
-      lastSent = evt.sequence;
+    if (backlog.length > 0) {
+      // Coalesce entire history replay into a single write syscall instead of N tiny TCP frames
+      const frames: string[] = [`: connected\n\n`];
+      for (const evt of backlog) {
+        frames.push(`id: ${evt.sequence}\nevent: agent_event\ndata: ${JSON.stringify(evt)}\n\n`);
+        lastSent = evt.sequence;
+      }
+      res.write(frames.join(""));
+    } else {
+      res.write(`: connected\n\n`);
     }
 
     const unsubscribe = this.store.subscribe(conversationId, (evt) => {

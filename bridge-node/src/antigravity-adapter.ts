@@ -56,6 +56,7 @@ export class AntigravityAdapter {
   private readonly activeChildProcs: Map<string, ChildProcess> = new Map();
   private readonly cliSessionMap: Map<string, string> = new Map();
   private readonly mirroredStepIndices: Map<string, number> = new Map();
+  private readonly transcriptFileCursors: Map<string, { size: number; mtimeMs: number; offset: number; remainder: string }> = new Map();
   private readonly lastUserTurnIdByConv: Map<string, string> = new Map();
   private readonly activeDesktopPollers: Map<string, NodeJS.Timeout> = new Map();
   private readonly activeCliRelayConvs: Set<string> = new Set();
@@ -211,7 +212,18 @@ export class AntigravityAdapter {
    */
   public syncTranscriptForConversation(conversationId: string): void {
     const transcriptPath = path.join(this.appDataDir, "brain", conversationId, ".system_generated", "logs", "transcript.jsonl");
-    if (!fs.existsSync(transcriptPath)) return;
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(transcriptPath);
+    } catch {
+      return;
+    }
+
+    const prevCursor = this.transcriptFileCursors.get(conversationId);
+    // O(1) stat fast-path: skip full file read & thousands of JSON.parse calls when file hasn't changed
+    if (prevCursor && prevCursor.size === stat.size && prevCursor.mtimeMs === stat.mtimeMs) {
+      return;
+    }
 
     let lastStepIndex = this.mirroredStepIndices.get(conversationId) ?? -1;
     // If we haven't indexed this session in memory yet, check if events were already persisted to SQLite
@@ -226,8 +238,41 @@ export class AntigravityAdapter {
     }
 
     try {
-      const raw = fs.readFileSync(transcriptPath, "utf8");
-      const lines = raw.split("\n");
+      // Incremental tail read when file only grew; full read if first time or truncated
+      let chunkText: string;
+      let nextRemainder = "";
+      const readOffset = prevCursor && stat.size >= prevCursor.offset ? prevCursor.offset : 0;
+      const prefix = prevCursor && stat.size >= prevCursor.offset ? prevCursor.remainder : "";
+
+      if (readOffset > 0) {
+        const deltaLen = stat.size - readOffset;
+        if (deltaLen <= 0) {
+          this.transcriptFileCursors.set(conversationId, {
+            size: stat.size,
+            mtimeMs: stat.mtimeMs,
+            offset: readOffset,
+            remainder: prefix
+          });
+          return;
+        }
+        const fd = fs.openSync(transcriptPath, "r");
+        try {
+          const buf = Buffer.allocUnsafe(deltaLen);
+          const bytesRead = fs.readSync(fd, buf, 0, deltaLen, readOffset);
+          chunkText = prefix + buf.subarray(0, bytesRead).toString("utf8");
+        } finally {
+          fs.closeSync(fd);
+        }
+      } else {
+        chunkText = fs.readFileSync(transcriptPath, "utf8");
+      }
+
+      const endsWithNewline = chunkText.endsWith("\n");
+      const lines = chunkText.split("\n");
+      if (!endsWithNewline && lines.length > 0) {
+        nextRemainder = lines.pop() || "";
+      }
+
       let currentTurnId = this.lastUserTurnIdByConv.get(conversationId) || "step_0";
 
       for (const line of lines) {
@@ -316,6 +361,12 @@ export class AntigravityAdapter {
       }
 
       this.mirroredStepIndices.set(conversationId, lastStepIndex);
+      this.transcriptFileCursors.set(conversationId, {
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        offset: stat.size,
+        remainder: nextRemainder
+      });
     } catch {
       // Ignore partial write races
     }
