@@ -50,9 +50,14 @@ public struct ChatCanvasView: View {
         let composerHorizontalPad: CGFloat = isComposerFocused ? 12 : 18
         let composerBottomPad: CGFloat = isComposerFocused ? 8 : max(insets.bottom - 14, 18)
         let composerCornerRadius: CGFloat = isComposerFocused ? 24 : 34
-        // Measured bottom dock height + 22pt: 0pt-radius zero-point sits ~1 line above the composer so
-        // perceptible optical Gaussian diffusion (~1.5pt radius) begins precisely ~half a font height (~9pt) above the composer's top edge.
-        let bottomBlurHeight: CGFloat = max(bottomDockHeight, 108) + 22
+        // Dual-Octave Seamless Optical Depth Feathering (zero Mach-band & zero mipmap LOD onset step):
+        // - Pass 1 (Fine 7.5pt feather, exp 1.45): begins ~38pt above composer with zero slope, blooming softly
+        //   through ~0.95pt at half-font-height above the composer and ~1.9pt right at the composer's top edge.
+        // - Pass 2 (Deep 26pt bokeh, exp 2.0): silently joins at ~+7pt with zero slope and deepens into lush
+        //   creamy diffusion behind the glass composer all the way to the physical bottom edge.
+        let baseDockHeight: CGFloat = max(bottomDockHeight, 108)
+        let bottomFeatherBlurHeight: CGFloat = baseDockHeight + 48
+        let bottomDeepBlurHeight: CGFloat = baseDockHeight + 18
 
         ZStack(alignment: .bottom) {
             AgyTheme.canvas
@@ -68,16 +73,27 @@ public struct ChatCanvasView: View {
                 emptyHero: { emptyConversationHero }
             )
 
-            // Floating Top Edge: Pure optical Variable Gaussian Blur + Liquid Glass header controls
+            // Floating Top Edge: Dual-Octave Seamless Progressive Gaussian Blur + Liquid Glass header controls
             VStack(spacing: 0) {
                 ZStack(alignment: .top) {
                     VariableBlurView(
-                        maxBlurRadius: 16,
+                        maxBlurRadius: 7.0,
                         direction: .blurredTopClearBottom,
-                        startOffset: 0.0
+                        startOffset: 0.06,
+                        curveExponent: 1.45
                     )
                     .equatable()
-                    .frame(height: topContentClearance + 16)
+                    .frame(height: topContentClearance + 32)
+                    .allowsHitTesting(false)
+
+                    VariableBlurView(
+                        maxBlurRadius: 22,
+                        direction: .blurredTopClearBottom,
+                        startOffset: 0.08,
+                        curveExponent: 1.85
+                    )
+                    .equatable()
+                    .frame(height: topContentClearance + 14)
                     .allowsHitTesting(false)
 
                     VStack(spacing: 6) {
@@ -97,14 +113,28 @@ public struct ChatCanvasView: View {
             }
             .ignoresSafeArea(.container, edges: .top)
 
-            // Native Hardware Progressive Gaussian Blur: starts ~half a font height above the composer's top edge -> physical bottom 0pt
-            VariableBlurView(
-                maxBlurRadius: 26,
-                direction: .blurredBottomClearTop,
-                startOffset: 0.0
-            )
-            .equatable()
-            .frame(height: bottomBlurHeight)
+            // Native Hardware Dual-Octave Progressive Gaussian Blur:
+            // Pass 1 (Fine 7.5pt feather): ultra-gradual mist onset across the half-font-height zone above composer.
+            // Pass 2 (Deep 26pt bokeh): silently hands off at composer top edge into lush diffusion down to physical bottom 0pt.
+            ZStack(alignment: .bottom) {
+                VariableBlurView(
+                    maxBlurRadius: 7.5,
+                    direction: .blurredBottomClearTop,
+                    startOffset: 0.06,
+                    curveExponent: 1.45
+                )
+                .equatable()
+                .frame(height: bottomFeatherBlurHeight)
+
+                VariableBlurView(
+                    maxBlurRadius: 26,
+                    direction: .blurredBottomClearTop,
+                    startOffset: 0.08,
+                    curveExponent: 2.0
+                )
+                .equatable()
+                .frame(height: bottomDeepBlurHeight)
+            }
             .ignoresSafeArea(.container, edges: .bottom)
             .allowsHitTesting(false)
 

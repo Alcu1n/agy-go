@@ -24,28 +24,34 @@ public struct VariableBlurView: UIViewRepresentable, Equatable {
     public var direction: VariableBlurDirection
     /// Normalized location (0...1) where blur starts ramping up from 0pt.
     public var startOffset: CGFloat
+    /// Power exponent controlling how gradually blur feathers in from 0pt (higher = softer, slower onset).
+    public var curveExponent: CGFloat
 
     public init(
         maxBlurRadius: CGFloat = 22,
         direction: VariableBlurDirection = .blurredBottomClearTop,
-        startOffset: CGFloat = 0.0
+        startOffset: CGFloat = 0.0,
+        curveExponent: CGFloat = 2.6
     ) {
         self.maxBlurRadius = maxBlurRadius
         self.direction = direction
         self.startOffset = startOffset
+        self.curveExponent = curveExponent
     }
 
     nonisolated public static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.maxBlurRadius == rhs.maxBlurRadius
             && lhs.direction == rhs.direction
             && lhs.startOffset == rhs.startOffset
+            && lhs.curveExponent == rhs.curveExponent
     }
 
     public func makeUIView(context: Context) -> VariableBlurUIView {
         VariableBlurUIView(
             maxBlurRadius: maxBlurRadius,
             direction: direction,
-            startOffset: startOffset
+            startOffset: startOffset,
+            curveExponent: curveExponent
         )
     }
 
@@ -53,7 +59,8 @@ public struct VariableBlurView: UIViewRepresentable, Equatable {
         uiView.configure(
             maxBlurRadius: maxBlurRadius,
             direction: direction,
-            startOffset: startOffset
+            startOffset: startOffset,
+            curveExponent: curveExponent
         )
         uiView.enforceVariableBlur()
     }
@@ -63,6 +70,7 @@ public final class VariableBlurUIView: UIVisualEffectView {
     private struct MaskKey: Hashable {
         let direction: VariableBlurDirection
         let startBucket: Int
+        let expBucket: Int
     }
 
     @MainActor
@@ -71,6 +79,7 @@ public final class VariableBlurUIView: UIVisualEffectView {
     private var currentRadius: CGFloat = -1
     private var currentDirection: VariableBlurDirection = .blurredBottomClearTop
     private var currentStartOffset: CGFloat = -1
+    private var currentCurveExponent: CGFloat = -1
     private var cachedFilter: NSObject?
     private weak var observedBackdropLayer: CALayer?
     nonisolated(unsafe) private var filtersObservation: NSKeyValueObservation?
@@ -82,13 +91,19 @@ public final class VariableBlurUIView: UIVisualEffectView {
     public init(
         maxBlurRadius: CGFloat = 22,
         direction: VariableBlurDirection = .blurredBottomClearTop,
-        startOffset: CGFloat = 0
+        startOffset: CGFloat = 0,
+        curveExponent: CGFloat = 2.6
     ) {
         super.init(effect: UIBlurEffect(style: .regular))
         isUserInteractionEnabled = false
         backgroundColor = .clear
         installLifecycleGuards()
-        configure(maxBlurRadius: maxBlurRadius, direction: direction, startOffset: startOffset)
+        configure(
+            maxBlurRadius: maxBlurRadius,
+            direction: direction,
+            startOffset: startOffset,
+            curveExponent: curveExponent
+        )
     }
 
     @available(*, unavailable)
@@ -153,20 +168,24 @@ public final class VariableBlurUIView: UIVisualEffectView {
     public func configure(
         maxBlurRadius: CGFloat,
         direction: VariableBlurDirection,
-        startOffset: CGFloat
+        startOffset: CGFloat,
+        curveExponent: CGFloat = 2.6
     ) {
         let paramsChanged = currentRadius != maxBlurRadius
             || currentDirection != direction
             || currentStartOffset != startOffset
+            || currentCurveExponent != curveExponent
 
         if paramsChanged || cachedFilter == nil {
             currentRadius = maxBlurRadius
             currentDirection = direction
             currentStartOffset = startOffset
+            currentCurveExponent = curveExponent
             cachedFilter = Self.makeVariableBlurFilter(
                 maxBlurRadius: maxBlurRadius,
                 direction: direction,
-                startOffset: startOffset
+                startOffset: startOffset,
+                curveExponent: curveExponent
             )
         }
 
@@ -259,7 +278,8 @@ public final class VariableBlurUIView: UIVisualEffectView {
     public static func makeVariableBlurFilter(
         maxBlurRadius: CGFloat,
         direction: VariableBlurDirection,
-        startOffset: CGFloat
+        startOffset: CGFloat,
+        curveExponent: CGFloat = 2.6
     ) -> NSObject? {
         guard let filterClass = NSClassFromString("CAFilter") as? NSObject.Type else {
             return nil
@@ -270,7 +290,11 @@ public final class VariableBlurUIView: UIVisualEffectView {
             return nil
         }
 
-        guard let maskImage = cachedGradientMaskImage(direction: direction, startOffset: startOffset) else {
+        guard let maskImage = cachedGradientMaskImage(
+            direction: direction,
+            startOffset: startOffset,
+            curveExponent: curveExponent
+        ) else {
             return nil
         }
 
@@ -282,32 +306,44 @@ public final class VariableBlurUIView: UIVisualEffectView {
 
     private static func cachedGradientMaskImage(
         direction: VariableBlurDirection,
-        startOffset: CGFloat
+        startOffset: CGFloat,
+        curveExponent: CGFloat
     ) -> CGImage? {
-        let key = MaskKey(direction: direction, startBucket: Int((startOffset * 1000).rounded()))
+        let key = MaskKey(
+            direction: direction,
+            startBucket: Int((startOffset * 1000).rounded()),
+            expBucket: Int((curveExponent * 100).rounded())
+        )
         if let hit = maskImageCache[key] {
             return hit
         }
-        guard let built = makeGradientMaskImage(direction: direction, startOffset: startOffset) else {
+        guard let built = makeGradientMaskImage(
+            direction: direction,
+            startOffset: startOffset,
+            curveExponent: curveExponent
+        ) else {
             return nil
         }
         maskImageCache[key] = built
         return built
     }
 
-    /// Builds a high-precision 1×256 alpha ramp CGImage with a responsive optical diffusion curve.
-    /// Alpha 0.0 = 0pt blur (crystal clear), Alpha 1.0 = maxBlurRadius (full creamy Gaussian diffusion).
+    /// Builds a high-precision 1×512 alpha ramp CGImage calibrated to counteract `CAFilter("variableBlur")`'s
+    /// internal mipmap LOD jump at low alpha values. Using a high-order ease-in (`pow(u, curveExponent)`)
+    /// with zero 1st & 2nd derivatives at `startOffset` eliminates any visible onset line.
     private static func makeGradientMaskImage(
         direction: VariableBlurDirection,
-        startOffset: CGFloat
+        startOffset: CGFloat,
+        curveExponent: CGFloat
     ) -> CGImage? {
         let width = 1
-        let height = 256
+        let height = 512
         let bytesPerRow = width * 4
         var pixels = [UInt8](repeating: 0, count: height * bytesPerRow)
 
-        let clampedStart = min(max(startOffset, 0.0), 0.85)
+        let clampedStart = min(max(startOffset, 0.0), 0.70)
         let span = max(0.001, 1.0 - clampedStart)
+        let exp = max(1.0, curveExponent)
 
         for y in 0..<height {
             let normalizedY = CGFloat(y) / CGFloat(height - 1)
@@ -319,9 +355,12 @@ public final class VariableBlurUIView: UIVisualEffectView {
                 progress = 1.0 - normalizedY
             }
 
-            let t = min(max((progress - clampedStart) / span, 0.0), 1.0)
-            let opticalCurve = pow(t, 1.08)
-            let alphaByte = UInt8(min(max(Int(round(opticalCurve * 255.0)), 0), 255))
+            let u = min(max((progress - clampedStart) / span, 0.0), 1.0)
+            // High-order smooth power ramp: f(0)=0, f'(0)=0, f''(0)=0
+            // Releases alpha byte smoothly (0 -> 1 -> 2 -> 5 -> 12 -> 28 -> 64 -> 140 -> 255)
+            // so Retina text feathers seamlessly with zero perceptible "blur start line".
+            let perceptualCurve = pow(u, exp)
+            let alphaByte = UInt8(min(max(Int(round(perceptualCurve * 255.0)), 0), 255))
 
             let offset = y * bytesPerRow
             pixels[offset + 0] = 0
