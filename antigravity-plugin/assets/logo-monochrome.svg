@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="agy_monochrome_bg" x1="16" y1="8" x2="112" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22252C"/>
+      <stop offset="55%" stop-color="#14161B"/>
+      <stop offset="100%" stop-color="#0B0C10"/>
+    </linearGradient>
+    <radialGradient id="agy_monochrome_bgGlow" cx="64" cy="54" r="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="agy_monochrome_body" x1="28" y1="22" x2="96" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="38%" stop-color="#E4E8EE"/>
+      <stop offset="72%" stop-color="#BAC2CE"/>
+      <stop offset="100%" stop-color="#8F98A6"/>
+    </linearGradient>
+    <radialGradient id="agy_monochrome_dome" cx="56" cy="36" r="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.92"/>
+      <stop offset="48%" stop-color="#DCE2EA" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#5D6470" stop-opacity="0.24"/>
+    </radialGradient>
+    <radialGradient id="agy_monochrome_spec" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.92"/>
+      <stop offset="52%" stop-color="#FFFFFF" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="agy_monochrome_shadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="agy_monochrome_clip">
+      <path d="M96.2 98.4C102.0 102.4 109.4 98.0 103.6 90.8C84.4 71.2 88.2 21.6 64 21.6C39.8 21.6 43.6 71.2 24.4 90.8C18.6 98.0 26.0 102.4 31.8 98.4C49.0 85.4 48.0 64.0 64 64.0C80.0 64.0 79.0 85.4 96.2 98.4Z"/>
+    </clipPath>
+  </defs>
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="url(#agy_monochrome_bg)"/>
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="url(#agy_monochrome_bgGlow)"/>
+  <rect x="2.75" y="2.75" width="122.5" height="122.5" rx="27.25" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1.5"/>
+  <ellipse cx="64" cy="109" rx="34" ry="5.5" fill="url(#agy_monochrome_shadow)"/>
+  <g clip-path="url(#agy_monochrome_clip)">
+    <path d="M96.2 98.4C102.0 102.4 109.4 98.0 103.6 90.8C84.4 71.2 88.2 21.6 64 21.6C39.8 21.6 43.6 71.2 24.4 90.8C18.6 98.0 26.0 102.4 31.8 98.4C49.0 85.4 48.0 64.0 64 64.0C80.0 64.0 79.0 85.4 96.2 98.4Z" fill="url(#agy_monochrome_body)"/>
+    <path d="M96.2 98.4C102.0 102.4 109.4 98.0 103.6 90.8C84.4 71.2 88.2 21.6 64 21.6C39.8 21.6 43.6 71.2 24.4 90.8C18.6 98.0 26.0 102.4 31.8 98.4C49.0 85.4 48.0 64.0 64 64.0C80.0 64.0 79.0 85.4 96.2 98.4Z" fill="url(#agy_monochrome_dome)"/>
+    <ellipse cx="56" cy="36" rx="18" ry="26" transform="rotate(-14 56 36)" fill="url(#agy_monochrome_spec)"/>
+    <path d="M96.2 98.4C102.0 102.4 109.4 98.0 103.6 90.8C84.4 71.2 88.2 21.6 64 21.6C39.8 21.6 43.6 71.2 24.4 90.8C18.6 98.0 26.0 102.4 31.8 98.4C49.0 85.4 48.0 64.0 64 64.0C80.0 64.0 79.0 85.4 96.2 98.4Z" stroke="#FFFFFF" stroke-opacity="0.56" stroke-width="2.6"/>
+  </g>
+  <path d="M47.4 75.2C52.6 67.6 57.5 65.4 64 65.4C70.5 65.4 75.4 67.6 80.6 75.2" stroke="#FFFFFF" stroke-opacity="0.72" stroke-width="2" stroke-linecap="round"/>
+</svg>

@@ -148,6 +148,15 @@ export interface BridgeAdminStatus {
   error?: string;
 }
 
+export interface HostSettingsPayload {
+  toolExecutionPolicy?: "always-proceed" | "request-review" | "strict" | "proceed-in-sandbox";
+  terminalSandboxEnabled?: boolean;
+  keepAwakeOnActiveRun?: boolean;
+  defaultModel?: string;
+  defaultEffort?: string;
+  desktopPluginIconStyle?: "color" | "monochrome" | "dark" | "indigo" | "minimal";
+}
+
 export interface WorkspaceSnapshot {
   ok: boolean;
   workspaceVersion?: number;
@@ -156,7 +165,7 @@ export interface WorkspaceSnapshot {
   conversations?: ConversationItem[];
   quota?: QuotaSummary | null;
   models?: string[];
-  hostSettings?: { defaultModel?: string; defaultEffort?: string; toolExecutionPolicy?: string };
+  hostSettings?: HostSettingsPayload;
   requestedConversationId?: string;
   initialConversationId?: string;
   initialEvents?: EventEnvelope[];
@@ -169,6 +178,7 @@ export interface WaitWorkspaceResult {
   changed?: boolean;
   workspaceVersion?: number;
   status?: BridgeAdminStatus;
+  hostSettings?: HostSettingsPayload;
   projects?: ProjectItem[];
   conversations?: ConversationItem[];
   error?: string;

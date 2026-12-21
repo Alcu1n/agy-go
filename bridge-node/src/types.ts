@@ -133,6 +133,8 @@ export interface TerminalSession {
   rows: number;
 }
 
+export type DesktopPluginIconStyle = "color" | "monochrome" | "dark" | "indigo" | "minimal";
+
 export interface HostSettings {
   toolExecutionPolicy: "always-proceed" | "request-review" | "strict" | "proceed-in-sandbox";
   terminalSandboxEnabled: boolean;
@@ -143,6 +145,7 @@ export interface HostSettings {
   commandDenylist: string[];
   defaultModel: string;
   defaultEffort: "low" | "medium" | "high" | "xhigh";
+  desktopPluginIconStyle: DesktopPluginIconStyle;
 }
 
 export interface MessageAttachmentPayload {

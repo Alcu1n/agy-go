@@ -1204,4 +1204,74 @@ async function handleMessage(msg) {
       fs.rmSync(mockWsB, { recursive: true, force: true });
     }
   });
+
+  it("persists desktopPluginIconStyle settings, syncs plugin logo.svg, and rejects invalid styles safely", async () => {
+    const iconTmpData = fs.mkdtempSync(path.join(os.tmpdir(), "agy-icon-data-"));
+    const iconTmpPlugin = fs.mkdtempSync(path.join(os.tmpdir(), "agy-icon-plugin-"));
+    fs.mkdirSync(path.join(iconTmpPlugin, "assets"), { recursive: true });
+    const iconServer = new AgyBridgeServer({
+      port: 0,
+      dataDir: iconTmpData,
+      pluginDir: iconTmpPlugin,
+      workspaces: [path.resolve(process.cwd(), "..")],
+      demoMode: true
+    });
+    try {
+      const { port } = await iconServer.start();
+      const url = `http://127.0.0.1:${port}`;
+      const wbRpc = async (method: string, params: Record<string, unknown> = {}) => {
+        const res = await fetch(`${url}/v1/admin/workbench/rpc`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ method, params })
+        });
+        assert.equal(res.status, 200);
+        const json = (await res.json()) as { ok: boolean; result?: Record<string, unknown>; error?: string };
+        assert.equal(json.ok, true, json.error);
+        return json.result!;
+      };
+
+      const initial = (await wbRpc("GetHostSettings")) as { settings: { desktopPluginIconStyle: string } };
+      assert.equal(initial.settings.desktopPluginIconStyle, "color");
+
+      for (const [style, expectedMarker] of [
+        ["monochrome", "#22252C"],
+        ["dark", "#171E2E"],
+        ["indigo", "#3F6CF7"],
+        ["minimal", "agy_plugin_minimal"],
+        ["color", "#F5F7FC"]
+      ] as const) {
+        const updated = (await wbRpc("UpdateHostSettings", {
+          settings: { desktopPluginIconStyle: style }
+        })) as {
+          settings: { desktopPluginIconStyle: string };
+          pluginIconSynced: boolean;
+          pluginIconPath: string;
+        };
+        assert.equal(updated.settings.desktopPluginIconStyle, style);
+        assert.equal(updated.pluginIconSynced, true);
+        assert.equal(updated.pluginIconPath, path.join(iconTmpPlugin, "assets", "logo.svg"));
+
+        const writtenSvg = fs.readFileSync(path.join(iconTmpPlugin, "assets", "logo.svg"), "utf8");
+        assert.ok(writtenSvg.startsWith("<svg "), `logo.svg for ${style} must be valid SVG`);
+        assert.ok(writtenSvg.includes(expectedMarker), `logo.svg for ${style} must include ${expectedMarker}`);
+      }
+
+      // Invalid style falls back safely to "color"
+      const fallback = (await wbRpc("UpdateHostSettings", {
+        settings: { desktopPluginIconStyle: "unknown-rainbow" }
+      })) as { settings: { desktopPluginIconStyle: string } };
+      assert.equal(fallback.settings.desktopPluginIconStyle, "color");
+
+      // Snapshot and wait-workspace both expose current hostSettings
+      const snapRes = await fetch(`${url}/v1/admin/workbench/snapshot`);
+      const snapJson = (await snapRes.json()) as { ok: boolean; hostSettings?: { desktopPluginIconStyle: string } };
+      assert.equal(snapJson.ok, true);
+      assert.equal(snapJson.hostSettings?.desktopPluginIconStyle, "color");
+    } finally {
+      await iconServer.stop();
+      fs.rmSync(iconTmpData, { recursive: true, force: true });
+      fs.rmSync(iconTmpPlugin, { recursive: true, force: true });
+    }
+  });
 });

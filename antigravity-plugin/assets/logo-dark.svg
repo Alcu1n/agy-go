@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="agy_dark_bg" x1="16" y1="6" x2="114" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#171E2E"/>
+      <stop offset="55%" stop-color="#101522"/>
+      <stop offset="100%" stop-color="#0A0D15"/>
+    </linearGradient>
+    <radialGradient id="agy_dark_bgGlow" cx="64" cy="52" r="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4B7BFF" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#0A0D15" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="agy_dark_tri" x1="24" y1="98" x2="104" y2="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FA5B52"/>
+      <stop offset="30%" stop-color="#F6CA44"/>
+      <stop offset="66%" stop-color="#3E82FF"/>
+      <stop offset="100%" stop-color="#22C98A"/>
+    </linearGradient>
+    <radialGradient id="agy_dark_blueCrown" cx="72" cy="36" r="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4B8BFF" stop-opacity="0.95"/>
+      <stop offset="55%" stop-color="#3B79F6" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#3B79F6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="agy_dark_greenWing" cx="98" cy="94" r="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#24D48F" stop-opacity="0.96"/>
+      <stop offset="55%" stop-color="#19BD7F" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#19BD7F" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="agy_dark_redWing" cx="28" cy="96" r="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF5F56" stop-opacity="0.96"/>
+      <stop offset="58%" stop-color="#FA7D4A" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#FA7D4A" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="agy_dark_spec" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.88"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="agy_dark_shL" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FF5E57" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#FF5E57" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="agy_dark_shR" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#1FD08C" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#1FD08C" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="agy_dark_clip">
+      <path d="M96.2 98.4C102.0 102.4 109.4 98.0 103.6 90.8C84.4 71.2 88.2 21.6 64 21.6C39.8 21.6 43.6 71.2 24.4 90.8C18.6 98.0 26.0 102.4 31.8 98.4C49.0 85.4 48.0 64.0 64 64.0C80.0 64.0 79.0 85.4 96.2 98.4Z"/>
+    </clipPath>
+  </defs>
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="url(#agy_dark_bg)"/>
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="url(#agy_dark_bgGlow)"/>
+  <rect x="2.75" y="2.75" width="122.5" height="122.5" rx="27.25" stroke="#8FB0FF" stroke-opacity="0.16" stroke-width="1.5"/>
+  <ellipse cx="36" cy="109" rx="22" ry="5.5" fill="url(#agy_dark_shL)"/>
+  <ellipse cx="92" cy="109" rx="22" ry="5.5" fill="url(#agy_dark_shR)"/>
+  <g clip-path="url(#agy_dark_clip)">
+    <path d="M96.2 98.4C102.0 102.4 109.4 98.0 103.6 90.8C84.4 71.2 88.2 21.6 64 21.6C39.8 21.6 43.6 71.2 24.4 90.8C18.6 98.0 26.0 102.4 31.8 98.4C49.0 85.4 48.0 64.0 64 64.0C80.0 64.0 79.0 85.4 96.2 98.4Z" fill="url(#agy_dark_tri)"/>
+    <path d="M96.2 98.4C102.0 102.4 109.4 98.0 103.6 90.8C84.4 71.2 88.2 21.6 64 21.6C39.8 21.6 43.6 71.2 24.4 90.8C18.6 98.0 26.0 102.4 31.8 98.4C49.0 85.4 48.0 64.0 64 64.0C80.0 64.0 79.0 85.4 96.2 98.4Z" fill="url(#agy_dark_blueCrown)"/>
+    <path d="M96.2 98.4C102.0 102.4 109.4 98.0 103.6 90.8C84.4 71.2 88.2 21.6 64 21.6C39.8 21.6 43.6 71.2 24.4 90.8C18.6 98.0 26.0 102.4 31.8 98.4C49.0 85.4 48.0 64.0 64 64.0C80.0 64.0 79.0 85.4 96.2 98.4Z" fill="url(#agy_dark_greenWing)"/>
+    <path d="M96.2 98.4C102.0 102.4 109.4 98.0 103.6 90.8C84.4 71.2 88.2 21.6 64 21.6C39.8 21.6 43.6 71.2 24.4 90.8C18.6 98.0 26.0 102.4 31.8 98.4C49.0 85.4 48.0 64.0 64 64.0C80.0 64.0 79.0 85.4 96.2 98.4Z" fill="url(#agy_dark_redWing)"/>
+    <ellipse cx="56" cy="36" rx="18" ry="26" transform="rotate(-14 56 36)" fill="url(#agy_dark_spec)"/>
+    <path d="M96.2 98.4C102.0 102.4 109.4 98.0 103.6 90.8C84.4 71.2 88.2 21.6 64 21.6C39.8 21.6 43.6 71.2 24.4 90.8C18.6 98.0 26.0 102.4 31.8 98.4C49.0 85.4 48.0 64.0 64 64.0C80.0 64.0 79.0 85.4 96.2 98.4Z" stroke="#FFFFFF" stroke-opacity="0.46" stroke-width="2.4"/>
+  </g>
+  <path d="M47.4 75.2C52.6 67.6 57.5 65.4 64 65.4C70.5 65.4 75.4 67.6 80.6 75.2" stroke="#FFFFFF" stroke-opacity="0.65" stroke-width="1.9" stroke-linecap="round"/>
+</svg>

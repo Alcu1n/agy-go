@@ -445,6 +445,40 @@ public struct TerminalChunkItem: Codable, Sendable {
     public let exitCode: Int?
 }
 
+public enum DesktopPluginIconStyle: String, CaseIterable, Identifiable, Codable, Sendable {
+    case color
+    case monochrome
+    case dark
+    case indigo
+    case minimal
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .color: return "彩色"
+        case .monochrome: return "黑白"
+        case .dark: return "暗夜"
+        case .indigo: return "靛蓝"
+        case .minimal: return "无底"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .color: return "陶瓷白底 · 柔彩微 3D"
+        case .monochrome: return "深炭黑底 · 银白浮雕"
+        case .dark: return "午夜曜石 · 发光柔彩"
+        case .indigo: return "冰白底 · 电光蓝玻璃"
+        case .minimal: return "透明无框 · 悬浮拱翼"
+        }
+    }
+
+    public init(rawStyle: String) {
+        self = DesktopPluginIconStyle(rawValue: rawStyle.lowercased()) ?? .color
+    }
+}
+
 public struct HostSettingsModel: Codable, Equatable, Sendable {
     public var toolExecutionPolicy: String
     public var terminalSandboxEnabled: Bool
@@ -455,6 +489,46 @@ public struct HostSettingsModel: Codable, Equatable, Sendable {
     public var commandDenylist: [String]
     public var defaultModel: String
     public var defaultEffort: String
+    public var desktopPluginIconStyle: String
+
+    public init(
+        toolExecutionPolicy: String,
+        terminalSandboxEnabled: Bool,
+        nonWorkspaceFileAccess: String,
+        internetAccessPolicy: String,
+        keepAwakeOnActiveRun: Bool,
+        commandAllowlist: [String],
+        commandDenylist: [String],
+        defaultModel: String,
+        defaultEffort: String,
+        desktopPluginIconStyle: String = DesktopPluginIconStyle.color.rawValue
+    ) {
+        self.toolExecutionPolicy = toolExecutionPolicy
+        self.terminalSandboxEnabled = terminalSandboxEnabled
+        self.nonWorkspaceFileAccess = nonWorkspaceFileAccess
+        self.internetAccessPolicy = internetAccessPolicy
+        self.keepAwakeOnActiveRun = keepAwakeOnActiveRun
+        self.commandAllowlist = commandAllowlist
+        self.commandDenylist = commandDenylist
+        self.defaultModel = defaultModel
+        self.defaultEffort = defaultEffort
+        self.desktopPluginIconStyle = desktopPluginIconStyle
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let def = HostSettingsModel.default
+        self.toolExecutionPolicy = try c.decodeIfPresent(String.self, forKey: .toolExecutionPolicy) ?? def.toolExecutionPolicy
+        self.terminalSandboxEnabled = try c.decodeIfPresent(Bool.self, forKey: .terminalSandboxEnabled) ?? def.terminalSandboxEnabled
+        self.nonWorkspaceFileAccess = try c.decodeIfPresent(String.self, forKey: .nonWorkspaceFileAccess) ?? def.nonWorkspaceFileAccess
+        self.internetAccessPolicy = try c.decodeIfPresent(String.self, forKey: .internetAccessPolicy) ?? def.internetAccessPolicy
+        self.keepAwakeOnActiveRun = try c.decodeIfPresent(Bool.self, forKey: .keepAwakeOnActiveRun) ?? def.keepAwakeOnActiveRun
+        self.commandAllowlist = try c.decodeIfPresent([String].self, forKey: .commandAllowlist) ?? def.commandAllowlist
+        self.commandDenylist = try c.decodeIfPresent([String].self, forKey: .commandDenylist) ?? def.commandDenylist
+        self.defaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel) ?? def.defaultModel
+        self.defaultEffort = try c.decodeIfPresent(String.self, forKey: .defaultEffort) ?? def.defaultEffort
+        self.desktopPluginIconStyle = try c.decodeIfPresent(String.self, forKey: .desktopPluginIconStyle) ?? def.desktopPluginIconStyle
+    }
 
     public static let `default` = HostSettingsModel(
         toolExecutionPolicy: "request-review",
@@ -465,7 +539,8 @@ public struct HostSettingsModel: Codable, Equatable, Sendable {
         commandAllowlist: ["git status", "git diff", "swift test"],
         commandDenylist: ["rm -rf /"],
         defaultModel: "Gemini 4 Neon",
-        defaultEffort: "high"
+        defaultEffort: "high",
+        desktopPluginIconStyle: DesktopPluginIconStyle.color.rawValue
     )
 }
 

@@ -18,6 +18,11 @@ cp "${PLUGIN_SRC}/plugin.json" "${PLUGIN_DST}/plugin.json"
 cp "${PLUGIN_SRC}/mcp_config.json" "${PLUGIN_DST}/mcp_config.json"
 cp "${PLUGIN_SRC}/hooks.json" "${PLUGIN_DST}/hooks.json"
 cp "${PLUGIN_SRC}/assets/logo.svg" "${PLUGIN_DST}/assets/logo.svg"
+for preset in "${PLUGIN_SRC}"/assets/logo-*.svg; do
+  if [[ -f "${preset}" ]]; then
+    cp "${preset}" "${PLUGIN_DST}/assets/$(basename "${preset}")"
+  fi
+done
 cp "${PLUGIN_SRC}/rules/AGENTS.md" "${PLUGIN_DST}/rules/AGENTS.md"
 cp "${PLUGIN_SRC}/bin/mcp-server.mjs" "${PLUGIN_DST}/bin/mcp-server.mjs"
 cp "${PLUGIN_SRC}/bin/agy-sync-hook.mjs" "${PLUGIN_DST}/bin/agy-sync-hook.mjs"

@@ -197,8 +197,8 @@ button:disabled {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 12px 12px 10px 14px;
+  gap: 6px;
+  padding: 12px 10px 10px 12px;
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
 }
@@ -206,19 +206,25 @@ button:disabled {
 .sb-brand {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   min-width: 0;
+  flex: 1;
 }
 
 .sb-brand-mark {
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   border-radius: 8px;
   display: grid;
   place-items: center;
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: transparent;
   flex-shrink: 0;
+}
+
+.sb-brand-mark .brand-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
 }
 
 .sb-brand-text {
@@ -247,8 +253,13 @@ button:disabled {
 .sb-top-actions {
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
   flex-shrink: 0;
+}
+
+.sb-top-actions .icon-btn {
+  width: 26px;
+  height: 26px;
 }
 
 .icon-btn {
@@ -2340,6 +2351,205 @@ dialog.wb-dialog::backdrop {
   background: var(--bg-sidebar);
   border: 1px solid var(--border-subtle);
   font-size: 12.5px;
+}
+
+dialog.wb-settings-dialog {
+  max-width: 540px;
+}
+
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.settings-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.settings-section-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+.settings-section-sub {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--fg-secondary);
+  line-height: 1.45;
+}
+
+.icon-style-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 520px) {
+  .icon-style-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.icon-style-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  padding: 10px 6px 9px;
+  border-radius: 12px;
+  background: var(--wb-bg-sidebar);
+  border: 1.5px solid var(--border-subtle);
+  text-align: center;
+  transition: border-color 140ms ease, background-color 140ms ease, transform 140ms ease, box-shadow 140ms ease;
+}
+
+.icon-style-card:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--wb-bg-surface);
+  transform: translateY(-1px);
+}
+
+.icon-style-card.is-selected {
+  border-color: var(--accent);
+  background: var(--wb-bg-surface);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.icon-style-check {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 16px;
+  height: 16px;
+  border-radius: 99px;
+  background: var(--accent);
+  color: #ffffff;
+  display: grid;
+  place-items: center;
+  opacity: 0;
+  transform: scale(0.8);
+  transition: opacity 140ms ease, transform 140ms ease;
+}
+
+.icon-style-card.is-selected .icon-style-check {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.icon-style-stage {
+  width: 50px;
+  height: 50px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  background: var(--wb-bg-canvas);
+  border: 1px solid var(--border-subtle);
+}
+
+.icon-style-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-primary);
+  line-height: 1.2;
+}
+
+.icon-style-tag {
+  font-size: 10px;
+  color: var(--fg-tertiary);
+  line-height: 1.2;
+}
+
+.icon-style-caption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  background: var(--wb-bg-sidebar);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  color: var(--fg-secondary);
+}
+
+.settings-card {
+  display: flex;
+  flex-direction: column;
+  border-radius: 11px;
+  background: var(--wb-bg-sidebar);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  font-size: 12.5px;
+}
+
+.settings-row + .settings-row {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.settings-row-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.settings-row-title {
+  font-weight: 500;
+  color: var(--fg-primary);
+}
+
+.settings-row-desc {
+  font-size: 11px;
+  color: var(--fg-tertiary);
+}
+
+.settings-switch {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 34px;
+  height: 20px;
+  border-radius: 99px;
+  background: var(--border-strong);
+  position: relative;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 150ms ease;
+}
+
+.settings-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 99px;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  transition: transform 150ms ease;
+}
+
+.settings-switch:checked {
+  background: var(--accent);
+}
+
+.settings-switch:checked::after {
+  transform: translateX(14px);
 }
 
 dialog.wb-lightbox {

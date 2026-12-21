@@ -13,6 +13,7 @@ import { PtyManager } from "./pty-manager.ts";
 import { AntigravityAdapter } from "./antigravity-adapter.ts";
 import type { AcpSpawnConfig } from "./persistent-acp-pool.ts";
 import { HostDiscoveryAndPower } from "./discovery.ts";
+import { syncDesktopPluginIcon } from "./plugin-icon.ts";
 import type { ApprovalDecision, ContextReference, Conversation, HostSettings, PairingQRPayload } from "./types.ts";
 
 export interface BridgeServerOptions {
@@ -21,6 +22,7 @@ export interface BridgeServerOptions {
   host?: string;
   dataDir: string;
   appDataDir?: string;
+  pluginDir?: string;
   workspaces: string[];
   demoMode?: boolean;
   relayUrl?: string;
@@ -590,6 +592,7 @@ export class AgyBridgeServer {
           changed: this.workspaceVersion > sinceVersion,
           workspaceVersion: this.workspaceVersion,
           status: this.getAdminStatus(false),
+          hostSettings: this.store.getHostSettings(),
           projects: this.store.listProjects(),
           conversations: this.store
             .listConversations(undefined, includeArchived)
@@ -1154,11 +1157,30 @@ export class AgyBridgeServer {
       }
 
       case "UpdateHostSettings": {
-        const next = this.store.saveHostSettings({ ...this.store.getHostSettings(), ...(body.settings as Partial<HostSettings>) });
+        const prev = this.store.getHostSettings();
+        const incoming = (body.settings && typeof body.settings === "object"
+          ? body.settings
+          : {}) as Partial<HostSettings>;
+        const next = this.store.saveHostSettings({ ...prev, ...incoming });
         if (body.forceKeepAwake !== undefined) {
           this.discovery.setKeepAwake(Boolean(body.forceKeepAwake));
         }
-        return { settings: next, keepAwakeActive: this.discovery.isKeepAwakeActive() };
+        let pluginIconSync = null;
+        const canTouchPluginDir = Boolean(this.opts.pluginDir) || !this.opts.demoMode;
+        if (
+          canTouchPluginDir &&
+          (incoming.desktopPluginIconStyle !== undefined || prev.desktopPluginIconStyle !== next.desktopPluginIconStyle)
+        ) {
+          pluginIconSync = syncDesktopPluginIcon(next.desktopPluginIconStyle, {
+            pluginDir: this.opts.pluginDir
+          });
+        }
+        return {
+          settings: next,
+          keepAwakeActive: this.discovery.isKeepAwakeActive(),
+          pluginIconSynced: pluginIconSync?.synced ?? false,
+          pluginIconPath: pluginIconSync?.writtenPaths?.[0]
+        };
       }
 
       case "RevokeDevice":

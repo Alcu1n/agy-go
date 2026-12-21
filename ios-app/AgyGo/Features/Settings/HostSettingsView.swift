@@ -747,6 +747,9 @@ private struct AdvancedHostSettingsView: View {
 
             ScrollView {
                 VStack(spacing: 16) {
+                    // Desktop Plugin Icon Style
+                    desktopPluginIconSection
+
                     // Execution Policy
                     VStack(alignment: .leading, spacing: 10) {
                         Text("执行策略")
@@ -909,6 +912,65 @@ private struct AdvancedHostSettingsView: View {
         }
     }
 
+    private var selectedDesktopIconStyle: DesktopPluginIconStyle {
+        DesktopPluginIconStyle(rawStyle: store.hostSettings.desktopPluginIconStyle)
+    }
+
+    private var desktopPluginIconSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("桌面端插件图标")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(AgyTheme.subtleText)
+                Spacer()
+                Text(selectedDesktopIconStyle.subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(AgyTheme.subtleText)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 4)
+
+            LazyVGrid(
+                columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 5),
+                spacing: 8
+            ) {
+                ForEach(DesktopPluginIconStyle.allCases) { style in
+                    let isSelected = style == selectedDesktopIconStyle
+                    Button {
+                        guard style != selectedDesktopIconStyle else { return }
+                        AgyHaptics.selection()
+                        store.hostSettings.desktopPluginIconStyle = style.rawValue
+                        Task {
+                            await store.saveHostSettings()
+                            AgyHaptics.success()
+                        }
+                    } label: {
+                        VStack(spacing: 6) {
+                            DesktopPluginIconPreviewGlyph(style: style, size: 38)
+                            Text(style.title)
+                                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? AgyTheme.accent : .primary)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(
+                            isSelected ? AgyTheme.accent.opacity(0.11) : AgyTheme.elevatedSurface.opacity(0.7),
+                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(isSelected ? AgyTheme.accent : AgyTheme.hairline, lineWidth: isSelected ? 1.5 : 0.8)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(12)
+            .agySquircle(radius: 22)
+        }
+    }
+
     private func fieldRow(_ label: String, placeholder: String, text: Binding<String>) -> some View {
         HStack {
             Text(label)
@@ -922,6 +984,142 @@ private struct AdvancedHostSettingsView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
+    }
+}
+
+private struct DesktopPluginIconPreviewGlyph: View {
+    let style: DesktopPluginIconStyle
+    var size: CGFloat = 38
+
+    var body: some View {
+        ZStack {
+            if style != .minimal {
+                RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                    .fill(cardBackground)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                            .strokeBorder(cardBorder, lineWidth: 0.8)
+                    )
+            }
+
+            RoundedAntigravityArchShape(frameless: style == .minimal)
+                .fill(archGradient)
+                .overlay(
+                    RoundedAntigravityArchShape(frameless: style == .minimal)
+                        .stroke(Color.white.opacity(style == .monochrome ? 0.55 : 0.45), lineWidth: 0.9)
+                )
+                .shadow(color: archShadowColor, radius: 2.5, x: 0, y: 2)
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+
+    private var cardBackground: LinearGradient {
+        switch style {
+        case .color, .indigo:
+            return LinearGradient(
+                colors: [Color(red: 1.0, green: 1.0, blue: 1.0), Color(red: 0.91, green: 0.94, blue: 0.97)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        case .monochrome:
+            return LinearGradient(
+                colors: [Color(red: 0.14, green: 0.15, blue: 0.18), Color(red: 0.05, green: 0.05, blue: 0.07)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        case .dark:
+            return LinearGradient(
+                colors: [Color(red: 0.09, green: 0.12, blue: 0.18), Color(red: 0.04, green: 0.05, blue: 0.09)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        case .minimal:
+            return LinearGradient(colors: [.clear], startPoint: .top, endPoint: .bottom)
+        }
+    }
+
+    private var cardBorder: Color {
+        switch style {
+        case .color, .indigo:
+            return Color.black.opacity(0.08)
+        case .monochrome, .dark:
+            return Color.white.opacity(0.15)
+        case .minimal:
+            return .clear
+        }
+    }
+
+    private var archGradient: LinearGradient {
+        switch style {
+        case .monochrome:
+            return LinearGradient(
+                colors: [Color.white, Color(red: 0.83, green: 0.86, blue: 0.90), Color(red: 0.60, green: 0.64, blue: 0.70)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        case .indigo:
+            return LinearGradient(
+                colors: [Color(red: 0.46, green: 0.66, blue: 1.0), Color(red: 0.25, green: 0.42, blue: 0.97), Color(red: 0.28, green: 0.84, blue: 0.74)],
+                startPoint: .top,
+                endPoint: .bottomTrailing
+            )
+        case .color, .dark, .minimal:
+            return LinearGradient(
+                colors: [
+                    Color(red: 0.98, green: 0.36, blue: 0.33),
+                    Color(red: 0.98, green: 0.81, blue: 0.29),
+                    Color(red: 0.25, green: 0.51, blue: 0.98),
+                    Color(red: 0.11, green: 0.77, blue: 0.52)
+                ],
+                startPoint: .bottomLeading,
+                endPoint: .topTrailing
+            )
+        }
+    }
+
+    private var archShadowColor: Color {
+        switch style {
+        case .monochrome:
+            return Color.white.opacity(0.18)
+        case .dark:
+            return Color(red: 0.25, green: 0.51, blue: 0.98).opacity(0.30)
+        default:
+            return Color.black.opacity(0.12)
+        }
+    }
+}
+
+private struct RoundedAntigravityArchShape: Shape {
+    var frameless: Bool = false
+
+    func path(in rect: CGRect) -> Path {
+        let sx = rect.width / 128.0
+        let sy = rect.height / 128.0
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + x * sx, y: rect.minY + y * sy)
+        }
+
+        var path = Path()
+        if frameless {
+            path.move(to: pt(102.6, 104.6))
+            path.addCurve(to: pt(111.2, 95.6), control1: pt(109.4, 109.2), control2: pt(118.0, 104.0))
+            path.addCurve(to: pt(64.0, 14.0), control1: pt(88.5, 72.4), control2: pt(93.0, 14.0))
+            path.addCurve(to: pt(16.8, 95.6), control1: pt(35.0, 14.0), control2: pt(39.5, 72.4))
+            path.addCurve(to: pt(25.4, 104.6), control1: pt(10.0, 104.0), control2: pt(18.6, 109.2))
+            path.addCurve(to: pt(64.0, 63.8), control1: pt(46.0, 89.2), control2: pt(44.8, 63.8))
+            path.addCurve(to: pt(102.6, 104.6), control1: pt(83.2, 63.8), control2: pt(82.0, 89.2))
+        } else {
+            path.move(to: pt(96.2, 98.4))
+            path.addCurve(to: pt(103.6, 90.8), control1: pt(102.0, 102.4), control2: pt(109.4, 98.0))
+            path.addCurve(to: pt(64.0, 21.6), control1: pt(84.4, 71.2), control2: pt(88.2, 21.6))
+            path.addCurve(to: pt(24.4, 90.8), control1: pt(39.8, 21.6), control2: pt(43.6, 71.2))
+            path.addCurve(to: pt(31.8, 98.4), control1: pt(18.6, 98.0), control2: pt(26.0, 102.4))
+            path.addCurve(to: pt(64.0, 64.0), control1: pt(49.0, 85.4), control2: pt(48.0, 64.0))
+            path.addCurve(to: pt(96.2, 98.4), control1: pt(80.0, 64.0), control2: pt(79.0, 85.4))
+        }
+        path.closeSubpath()
+        return path
     }
 }
 

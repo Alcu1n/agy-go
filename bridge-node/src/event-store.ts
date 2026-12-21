@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import path from "node:path";
+import { normalizeDesktopPluginIconStyle } from "./plugin-icon.ts";
 import type {
   AgentEventEnvelope,
   AgentEventPayload,
@@ -20,7 +21,8 @@ export const DEFAULT_HOST_SETTINGS: HostSettings = {
   commandAllowlist: ["git status", "git diff", "swift test", "npm test"],
   commandDenylist: ["rm -rf /", "sudo rm -rf"],
   defaultModel: "Gemini 4 Neon",
-  defaultEffort: "high"
+  defaultEffort: "high",
+  desktopPluginIconStyle: "color"
 };
 
 type EventListener = (event: AgentEventEnvelope) => void;
@@ -585,14 +587,22 @@ export class EventStore {
       .prepare(`SELECT value_json FROM kv_settings WHERE key = 'host_settings'`)
       .get() as { value_json: string } | undefined;
     if (!row) return { ...DEFAULT_HOST_SETTINGS };
-    return { ...DEFAULT_HOST_SETTINGS, ...(JSON.parse(row.value_json) as Partial<HostSettings>) };
+    const merged = { ...DEFAULT_HOST_SETTINGS, ...(JSON.parse(row.value_json) as Partial<HostSettings>) };
+    merged.desktopPluginIconStyle = normalizeDesktopPluginIconStyle(merged.desktopPluginIconStyle);
+    return merged;
   }
 
   public saveHostSettings(settings: HostSettings): HostSettings {
+    const normalized: HostSettings = {
+      ...DEFAULT_HOST_SETTINGS,
+      ...settings,
+      desktopPluginIconStyle: normalizeDesktopPluginIconStyle(settings.desktopPluginIconStyle)
+    };
     this.db
       .prepare(`INSERT INTO kv_settings (key, value_json) VALUES ('host_settings', ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`)
-      .run(JSON.stringify(settings));
-    return settings;
+      .run(JSON.stringify(normalized));
+    this.notifyWorkspaceChanged();
+    return normalized;
   }
 
   public close(): void {

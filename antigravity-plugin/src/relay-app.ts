@@ -1,5 +1,10 @@
 import qrcode from "qrcode-generator";
-import { Icons } from "./icons.ts";
+import {
+  DESKTOP_PLUGIN_ICON_STYLES,
+  Icons,
+  normalizeDesktopPluginIconStyle,
+  type DesktopPluginIconStyle,
+} from "./icons.ts";
 import { escapeHtml, renderMarkdown, renderUnifiedDiff } from "./markdown.ts";
 import {
   WorkbenchTransport,
@@ -11,6 +16,7 @@ import {
   type ConversationItem,
   type DiffFileSummary,
   type EventEnvelope,
+  type HostSettingsPayload,
   type MessageAttachment,
   type ProjectItem,
   type QuotaSummary,
@@ -102,6 +108,31 @@ function saveCollapsedProjects() {
   }
 }
 
+const ICON_STYLE_STORAGE_KEY = "agy-go:plugin-icon-style:v1";
+function loadSavedIconStyle(): DesktopPluginIconStyle {
+  try {
+    return normalizeDesktopPluginIconStyle(window.localStorage?.getItem(ICON_STYLE_STORAGE_KEY));
+  } catch {
+    return "color";
+  }
+}
+function saveIconStyleLocally(style: DesktopPluginIconStyle) {
+  try {
+    window.localStorage?.setItem(ICON_STYLE_STORAGE_KEY, style);
+  } catch {
+    // ignore
+  }
+}
+
+let desktopPluginIconStyle: DesktopPluginIconStyle = loadSavedIconStyle();
+let hostSettings: HostSettingsPayload = {
+  toolExecutionPolicy: "request-review",
+  terminalSandboxEnabled: true,
+  keepAwakeOnActiveRun: true,
+  desktopPluginIconStyle,
+};
+let settingsSaving = false;
+
 const collapsedProjects = loadCollapsedProjects();
 let initializedCollapse = collapsedProjects.size > 0;
 let lastSidebarHtml = "";
@@ -184,6 +215,7 @@ let toastTimer: number | null = null;
 
 // ---- Persistent DOM References (mounted once so live streaming NEVER steals input focus) ----
 let shellEl!: HTMLElement;
+let sbBrandMarkEl!: HTMLElement;
 let sbStateEl!: HTMLElement;
 let sbTreeEl!: HTMLElement;
 let sbFooterEl!: HTMLElement;
@@ -209,6 +241,8 @@ let diffFilesEl!: HTMLElement;
 let diffContentEl!: HTMLElement;
 let pairingDialogEl!: HTMLDialogElement;
 let pairingBodyEl!: HTMLElement;
+let settingsDialogEl!: HTMLDialogElement;
+let settingsBodyEl!: HTMLElement;
 let projectDialogEl!: HTMLDialogElement;
 let projectBodyEl!: HTMLElement;
 let lightboxDialogEl!: HTMLDialogElement;
@@ -405,7 +439,7 @@ function mountShell() {
       <aside class="wb-sidebar" aria-label="项目与会话导航">
         <div class="sb-top">
           <div class="sb-brand">
-            <div class="sb-brand-mark">${Icons.brand()}</div>
+            <div class="sb-brand-mark" id="sb-brand-mark">${Icons.brand(desktopPluginIconStyle, 30, "sb_brand")}</div>
             <div class="sb-brand-text">
               <div class="sb-brand-name">Agy Go</div>
               <div class="sb-brand-state" id="sb-state">
@@ -416,6 +450,7 @@ function mountShell() {
           <div class="sb-top-actions">
             <button type="button" class="icon-btn" id="btn-new-global" title="新建对话">${Icons.plus(15)}</button>
             <button type="button" class="icon-btn" id="btn-pairing" title="手机配对与设备">${Icons.qr(15)}</button>
+            <button type="button" class="icon-btn" id="btn-settings" title="插件与工作台设置">${Icons.settings(14)}</button>
             <button type="button" class="icon-btn" id="btn-refresh" title="刷新工作区">${Icons.refresh(14)}</button>
           </div>
         </div>
@@ -493,6 +528,14 @@ function mountShell() {
         <div class="dlg-body" id="pairing-body"></div>
       </dialog>
 
+      <dialog class="wb-dialog wb-settings-dialog" id="settings-dialog" aria-label="工作台与插件设置">
+        <div class="dlg-head">
+          <h2 class="dlg-title">工作台与插件设置</h2>
+          <button type="button" class="icon-btn" id="btn-close-settings" title="关闭">${Icons.x(15)}</button>
+        </div>
+        <div class="dlg-body" id="settings-body"></div>
+      </dialog>
+
       <dialog class="wb-dialog wb-project-dialog" id="project-dialog" aria-label="添加或新建项目">
         <div class="dlg-head">
           <h2 class="dlg-title">添加或新建项目</h2>
@@ -510,6 +553,7 @@ function mountShell() {
   `;
 
   shellEl = document.getElementById("wb-shell")!;
+  sbBrandMarkEl = document.getElementById("sb-brand-mark")!;
   sbStateEl = document.getElementById("sb-state")!;
   sbTreeEl = document.getElementById("sb-tree")!;
   sbFooterEl = document.getElementById("sb-footer")!;
@@ -535,6 +579,8 @@ function mountShell() {
   diffContentEl = document.getElementById("diff-content")!;
   pairingDialogEl = document.getElementById("pairing-dialog") as HTMLDialogElement;
   pairingBodyEl = document.getElementById("pairing-body")!;
+  settingsDialogEl = document.getElementById("settings-dialog") as HTMLDialogElement;
+  settingsBodyEl = document.getElementById("settings-body")!;
   projectDialogEl = document.getElementById("project-dialog") as HTMLDialogElement;
   projectBodyEl = document.getElementById("project-body")!;
   lightboxDialogEl = document.getElementById("lightbox-dialog") as HTMLDialogElement;
@@ -563,6 +609,12 @@ function bindStaticEvents() {
   document.getElementById("btn-close-pairing")!.addEventListener("click", () => pairingDialogEl.close());
   pairingDialogEl.addEventListener("click", (e) => {
     if (e.target === pairingDialogEl) pairingDialogEl.close();
+  });
+
+  document.getElementById("btn-settings")!.addEventListener("click", () => void openSettingsDialog());
+  document.getElementById("btn-close-settings")!.addEventListener("click", () => settingsDialogEl.close());
+  settingsDialogEl.addEventListener("click", (e) => {
+    if (e.target === settingsDialogEl) settingsDialogEl.close();
   });
 
   document.getElementById("btn-close-project")!.addEventListener("click", () => projectDialogEl.close());
@@ -1324,7 +1376,7 @@ function renderTimeline() {
     composerZoneEl.hidden = true;
     timelineInnerEl.innerHTML = `
       <div class="empty-state">
-        <div class="sb-brand-mark" style="width:42px;height:42px;border-radius:12px">${Icons.brand()}</div>
+        <div class="sb-brand-mark" id="empty-brand-mark" style="width:48px;height:48px;border-radius:12px">${Icons.brand(desktopPluginIconStyle, 48, "empty_brand")}</div>
         <h2 class="empty-title">手机与桌面，共享同一原生会话</h2>
         <p class="empty-desc">所有对话均由本机 Antigravity CLI 单引擎驱动，单一 UUID 完整保留上下文与模型精度，与 iPhone 端实时流式同步。</p>
         <div class="empty-actions">
@@ -1694,6 +1746,197 @@ function renderPairingDialogContent() {
 function openPairingDialog() {
   renderPairingDialogContent();
   if (!pairingDialogEl.open) pairingDialogEl.showModal();
+}
+
+// ---- Settings Dialog (Desktop Plugin Icon Styles & Host Preferences) ----
+
+function renderBrandMarks() {
+  if (sbBrandMarkEl) {
+    sbBrandMarkEl.innerHTML = Icons.brand(desktopPluginIconStyle, 30, "sb_brand");
+  }
+  const emptyMark = document.getElementById("empty-brand-mark");
+  if (emptyMark) {
+    emptyMark.innerHTML = Icons.brand(desktopPluginIconStyle, 48, "empty_brand");
+  }
+}
+
+function applyHostSettingsPayload(next?: HostSettingsPayload | null) {
+  if (!next || typeof next !== "object") return;
+  hostSettings = { ...hostSettings, ...next };
+  const style = normalizeDesktopPluginIconStyle(next.desktopPluginIconStyle ?? hostSettings.desktopPluginIconStyle);
+  if (style !== desktopPluginIconStyle) {
+    desktopPluginIconStyle = style;
+    saveIconStyleLocally(style);
+    renderBrandMarks();
+  }
+  if (settingsDialogEl?.open) {
+    renderSettingsDialogContent();
+  }
+}
+
+async function openSettingsDialog() {
+  renderSettingsDialogContent();
+  if (!settingsDialogEl.open) settingsDialogEl.showModal();
+  const resp = await transport.rpc<{ settings?: HostSettingsPayload }>("GetHostSettings", {});
+  if (resp.ok && resp.result?.settings) {
+    applyHostSettingsPayload(resp.result.settings);
+  }
+}
+
+async function handleSelectDesktopIconStyle(style: DesktopPluginIconStyle) {
+  const normalized = normalizeDesktopPluginIconStyle(style);
+  desktopPluginIconStyle = normalized;
+  hostSettings = { ...hostSettings, desktopPluginIconStyle: normalized };
+  saveIconStyleLocally(normalized);
+  renderBrandMarks();
+  settingsSaving = true;
+  renderSettingsDialogContent();
+
+  try {
+    const resp = await transport.rpc<{
+      settings?: HostSettingsPayload;
+      pluginIconSynced?: boolean;
+    }>("UpdateHostSettings", {
+      settings: { desktopPluginIconStyle: normalized },
+    });
+    const label = DESKTOP_PLUGIN_ICON_STYLES.find((s) => s.id === normalized)?.label || normalized;
+    if (resp.ok && resp.result?.settings) {
+      applyHostSettingsPayload(resp.result.settings);
+      if (resp.result.pluginIconSynced) {
+        showToast(`已切换为「${label}」图标并同步插件 logo.svg（如侧边栏有缓存可重载生效）`);
+      } else {
+        showToast(`已切换为「${label}」图标样式`);
+      }
+    } else {
+      showToast(`图标已预览切换为「${label}」，同步宿主机失败：${resp.error || "离线"}`);
+    }
+  } finally {
+    settingsSaving = false;
+    renderSettingsDialogContent();
+  }
+}
+
+async function handleUpdateHostPreference(patch: Partial<HostSettingsPayload>, forceKeepAwake?: boolean) {
+  hostSettings = { ...hostSettings, ...patch };
+  settingsSaving = true;
+  renderSettingsDialogContent();
+  try {
+    const body: Record<string, unknown> = { settings: patch };
+    if (forceKeepAwake !== undefined) body.forceKeepAwake = forceKeepAwake;
+    const resp = await transport.rpc<{ settings?: HostSettingsPayload }>("UpdateHostSettings", body);
+    if (resp.ok && resp.result?.settings) {
+      applyHostSettingsPayload(resp.result.settings);
+      showToast("已同步宿主机设置");
+    } else {
+      showToast(`保存失败：${resp.error || "未知错误"}`);
+    }
+  } finally {
+    settingsSaving = false;
+    renderSettingsDialogContent();
+  }
+}
+
+function renderSettingsDialogContent() {
+  const currentOption =
+    DESKTOP_PLUGIN_ICON_STYLES.find((s) => s.id === desktopPluginIconStyle) || DESKTOP_PLUGIN_ICON_STYLES[0];
+  const policy = hostSettings.toolExecutionPolicy || "request-review";
+  const sandboxOn = hostSettings.terminalSandboxEnabled !== false;
+  const keepAwakeOn = hostSettings.keepAwakeOnActiveRun !== false;
+
+  const cardsHtml = DESKTOP_PLUGIN_ICON_STYLES.map((opt) => {
+    const isSelected = opt.id === desktopPluginIconStyle;
+    return `
+      <button
+        type="button"
+        class="icon-style-card ${isSelected ? "is-selected" : ""}"
+        data-icon-style="${opt.id}"
+        aria-pressed="${isSelected}"
+        title="${escapeHtml(opt.description)}"
+        ${settingsSaving ? "disabled" : ""}
+      >
+        <span class="icon-style-check" aria-hidden="true">${Icons.check(10)}</span>
+        <span class="icon-style-stage">${Icons.brand(opt.id, 38, `stg_opt_${opt.id}`)}</span>
+        <span class="icon-style-label">${escapeHtml(opt.label)}</span>
+        <span class="icon-style-tag">${escapeHtml(opt.badge)}</span>
+      </button>`;
+  }).join("");
+
+  settingsBodyEl.innerHTML = `
+    <section class="settings-section">
+      <div class="settings-section-head">
+        <h3 class="settings-section-title">桌面端插件图标样式</h3>
+        <span class="dir-badge">已同步多端设置</span>
+      </div>
+      <p class="settings-section-sub">选择 Antigravity 桌面端插件及工作台品牌图标外观。切换后会立即更新工作台图标，并同步覆写本机已安装插件的 <code>assets/logo.svg</code>。</p>
+      <div class="icon-style-grid" role="radiogroup" aria-label="桌面端插件图标样式">${cardsHtml}</div>
+      <div class="icon-style-caption">
+        <span>当前样式：<strong>${escapeHtml(currentOption.label)}</strong> · ${escapeHtml(currentOption.description)}</span>
+      </div>
+    </section>
+
+    <section class="settings-section">
+      <div class="settings-section-head">
+        <h3 class="settings-section-title">宿主机执行偏好</h3>
+      </div>
+      <div class="settings-card">
+        <div class="settings-row">
+          <div class="settings-row-info">
+            <span class="settings-row-title">工具审批策略</span>
+            <span class="settings-row-desc">控制终端命令与写入工具的自动放行级别</span>
+          </div>
+          <select id="stg-policy-select" class="compact-select" ${settingsSaving ? "disabled" : ""}>
+            <option value="request-review" ${policy === "request-review" ? "selected" : ""}>每次询问</option>
+            <option value="proceed-in-sandbox" ${policy === "proceed-in-sandbox" ? "selected" : ""}>沙箱自动</option>
+            <option value="strict" ${policy === "strict" ? "selected" : ""}>严格模式</option>
+            <option value="always-proceed" ${policy === "always-proceed" ? "selected" : ""}>全部自动</option>
+          </select>
+        </div>
+        <div class="settings-row">
+          <div class="settings-row-info">
+            <span class="settings-row-title">终端沙箱</span>
+            <span class="settings-row-desc">在受限沙箱环境下优先执行远程命令</span>
+          </div>
+          <input type="checkbox" id="stg-sandbox-toggle" class="settings-switch" ${sandboxOn ? "checked" : ""} ${settingsSaving ? "disabled" : ""} />
+        </div>
+        <div class="settings-row">
+          <div class="settings-row-info">
+            <span class="settings-row-title">任务运行防休眠</span>
+            <span class="settings-row-desc">有活跃会话执行时防止 Mac 自动休眠</span>
+          </div>
+          <input type="checkbox" id="stg-awake-toggle" class="settings-switch" ${keepAwakeOn ? "checked" : ""} ${settingsSaving ? "disabled" : ""} />
+        </div>
+      </div>
+    </section>
+
+    <div class="dlg-footer">
+      <button type="button" class="btn btn-primary" id="btn-settings-done">完成</button>
+    </div>
+  `;
+
+  settingsBodyEl.querySelectorAll<HTMLButtonElement>("[data-icon-style]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const chosen = normalizeDesktopPluginIconStyle(btn.dataset.iconStyle);
+      if (chosen === desktopPluginIconStyle) return;
+      void handleSelectDesktopIconStyle(chosen);
+    });
+  });
+
+  settingsBodyEl.querySelector<HTMLSelectElement>("#stg-policy-select")?.addEventListener("change", (e) => {
+    const val = (e.currentTarget as HTMLSelectElement).value as HostSettingsPayload["toolExecutionPolicy"];
+    void handleUpdateHostPreference({ toolExecutionPolicy: val });
+  });
+
+  settingsBodyEl.querySelector<HTMLInputElement>("#stg-sandbox-toggle")?.addEventListener("change", (e) => {
+    const checked = (e.currentTarget as HTMLInputElement).checked;
+    void handleUpdateHostPreference({ terminalSandboxEnabled: checked });
+  });
+
+  settingsBodyEl.querySelector<HTMLInputElement>("#stg-awake-toggle")?.addEventListener("change", (e) => {
+    const checked = (e.currentTarget as HTMLInputElement).checked;
+    void handleUpdateHostPreference({ keepAwakeOnActiveRun: checked }, checked);
+  });
+
+  settingsBodyEl.querySelector("#btn-settings-done")?.addEventListener("click", () => settingsDialogEl.close());
 }
 
 // ---- Project Manager Dialog (Open Existing Folder / Create New Project) ----
@@ -2429,6 +2672,7 @@ function applySnapshot(snap: WorkspaceSnapshot) {
   if (Array.isArray(snap.conversations)) conversations = snap.conversations;
   if (snap.quota !== undefined) quota = snap.quota;
   if (Array.isArray(snap.models) && snap.models.length > 0) availableModels = snap.models;
+  if (snap.hostSettings) applyHostSettingsPayload(snap.hostSettings);
 
   // Hydrate pre-bundled initial conversation events immediately so first paint has zero loading flash
   if (snap.initialConversationId && Array.isArray(snap.initialEvents)) {
@@ -2596,6 +2840,7 @@ async function runWorkspaceWatchLoop() {
         if (res.workspaceVersion) workspaceVersion = Math.max(workspaceVersion, res.workspaceVersion);
         if (res.status) bridgeStatus = res.status;
         if (res.changed) {
+          if (res.hostSettings) applyHostSettingsPayload(res.hostSettings);
           if (Array.isArray(res.projects)) projects = res.projects;
           if (Array.isArray(res.conversations)) conversations = res.conversations;
           renderSidebarTree();

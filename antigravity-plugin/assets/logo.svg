@@ -1,15 +1,64 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
   <defs>
-    <linearGradient id="wingL" x1="22" y1="18" x2="62" y2="96" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#80A0FF"/>
-      <stop offset="100%" stop-color="#3D5EEB"/>
+    <linearGradient id="agy_color_bg" x1="12" y1="6" x2="116" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="58%" stop-color="#F5F7FC"/>
+      <stop offset="100%" stop-color="#E9EFF8"/>
     </linearGradient>
-    <linearGradient id="wingR" x1="66" y1="18" x2="106" y2="96" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#B8CBFF"/>
-      <stop offset="100%" stop-color="#5B7BFF" stop-opacity="0.72"/>
+    <linearGradient id="agy_color_tri" x1="24" y1="98" x2="104" y2="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FA5D54"/>
+      <stop offset="30%" stop-color="#FBD04C"/>
+      <stop offset="65%" stop-color="#4082FA"/>
+      <stop offset="100%" stop-color="#1AC284"/>
     </linearGradient>
+    <radialGradient id="agy_color_blueCrown" cx="72" cy="36" r="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4485FF" stop-opacity="0.96"/>
+      <stop offset="56%" stop-color="#3A78F5" stop-opacity="0.54"/>
+      <stop offset="100%" stop-color="#3A78F5" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="agy_color_greenWing" cx="98" cy="94" r="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1ECA87" stop-opacity="0.96"/>
+      <stop offset="58%" stop-color="#18B77C" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#18B77C" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="agy_color_redWing" cx="28" cy="96" r="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FA5B52" stop-opacity="0.96"/>
+      <stop offset="56%" stop-color="#FB7D4B" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#FB7D4B" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="agy_color_spec" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.90"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="agy_color_shL" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#D96B66" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#D96B66" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="agy_color_shC" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#4A6491" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#4A6491" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="agy_color_shR" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#22A87A" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#22A87A" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="agy_color_clip">
+      <path d="M96.2 98.4C102.0 102.4 109.4 98.0 103.6 90.8C84.4 71.2 88.2 21.6 64 21.6C39.8 21.6 43.6 71.2 24.4 90.8C18.6 98.0 26.0 102.4 31.8 98.4C49.0 85.4 48.0 64.0 64 64.0C80.0 64.0 79.0 85.4 96.2 98.4Z"/>
+    </clipPath>
   </defs>
-  <path d="M59.5 17L19 94.5L59.5 75.5Z" fill="url(#wingL)"/>
-  <path d="M68.5 17L109 94.5L68.5 75.5Z" fill="url(#wingR)"/>
-  <path d="M30 109.5Q64 96.5 98 109.5" stroke="#7091FF" stroke-width="6.5" stroke-linecap="round"/>
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="url(#agy_color_bg)"/>
+  <rect x="2.75" y="2.75" width="122.5" height="122.5" rx="27.25" stroke="#1E2C47" stroke-opacity="0.09" stroke-width="1.5"/>
+  <ellipse cx="36" cy="109" rx="20" ry="5" fill="url(#agy_color_shL)"/>
+  <ellipse cx="64" cy="109.5" rx="28" ry="5" fill="url(#agy_color_shC)"/>
+  <ellipse cx="92" cy="109" rx="20" ry="5" fill="url(#agy_color_shR)"/>
+  <g clip-path="url(#agy_color_clip)">
+    <path d="M96.2 98.4C102.0 102.4 109.4 98.0 103.6 90.8C84.4 71.2 88.2 21.6 64 21.6C39.8 21.6 43.6 71.2 24.4 90.8C18.6 98.0 26.0 102.4 31.8 98.4C49.0 85.4 48.0 64.0 64 64.0C80.0 64.0 79.0 85.4 96.2 98.4Z" fill="url(#agy_color_tri)"/>
+    <path d="M96.2 98.4C102.0 102.4 109.4 98.0 103.6 90.8C84.4 71.2 88.2 21.6 64 21.6C39.8 21.6 43.6 71.2 24.4 90.8C18.6 98.0 26.0 102.4 31.8 98.4C49.0 85.4 48.0 64.0 64 64.0C80.0 64.0 79.0 85.4 96.2 98.4Z" fill="url(#agy_color_blueCrown)"/>
+    <path d="M96.2 98.4C102.0 102.4 109.4 98.0 103.6 90.8C84.4 71.2 88.2 21.6 64 21.6C39.8 21.6 43.6 71.2 24.4 90.8C18.6 98.0 26.0 102.4 31.8 98.4C49.0 85.4 48.0 64.0 64 64.0C80.0 64.0 79.0 85.4 96.2 98.4Z" fill="url(#agy_color_greenWing)"/>
+    <path d="M96.2 98.4C102.0 102.4 109.4 98.0 103.6 90.8C84.4 71.2 88.2 21.6 64 21.6C39.8 21.6 43.6 71.2 24.4 90.8C18.6 98.0 26.0 102.4 31.8 98.4C49.0 85.4 48.0 64.0 64 64.0C80.0 64.0 79.0 85.4 96.2 98.4Z" fill="url(#agy_color_redWing)"/>
+    <ellipse cx="56" cy="36" rx="18" ry="26" transform="rotate(-14 56 36)" fill="url(#agy_color_spec)"/>
+    <path d="M96.2 98.4C102.0 102.4 109.4 98.0 103.6 90.8C84.4 71.2 88.2 21.6 64 21.6C39.8 21.6 43.6 71.2 24.4 90.8C18.6 98.0 26.0 102.4 31.8 98.4C49.0 85.4 48.0 64.0 64 64.0C80.0 64.0 79.0 85.4 96.2 98.4Z" stroke="#FFFFFF" stroke-opacity="0.54" stroke-width="2.4"/>
+  </g>
+  <path d="M47.4 75.2C52.6 67.6 57.5 65.4 64 65.4C70.5 65.4 75.4 67.6 80.6 75.2" stroke="#FFFFFF" stroke-opacity="0.72" stroke-width="1.9" stroke-linecap="round"/>
 </svg>

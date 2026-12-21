@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="agy_indigo_bg" x1="12" y1="6" x2="116" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBFCFF"/>
+      <stop offset="60%" stop-color="#F2F5FC"/>
+      <stop offset="100%" stop-color="#E7EEF9"/>
+    </linearGradient>
+    <linearGradient id="agy_indigo_body" x1="48" y1="20" x2="88" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#76A9FF"/>
+      <stop offset="46%" stop-color="#3F6CF7"/>
+      <stop offset="100%" stop-color="#2952DF"/>
+    </linearGradient>
+    <radialGradient id="agy_indigo_mint" cx="98" cy="94" r="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#48E0BE" stop-opacity="0.72"/>
+      <stop offset="60%" stop-color="#38C9D8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#38C9D8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="agy_indigo_coral" cx="30" cy="88" r="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF9E92" stop-opacity="0.58"/>
+      <stop offset="60%" stop-color="#B088FF" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#B088FF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="agy_indigo_spec" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.90"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="agy_indigo_shadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#365DE0" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#365DE0" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="agy_indigo_clip">
+      <path d="M96.2 98.4C102.0 102.4 109.4 98.0 103.6 90.8C84.4 71.2 88.2 21.6 64 21.6C39.8 21.6 43.6 71.2 24.4 90.8C18.6 98.0 26.0 102.4 31.8 98.4C49.0 85.4 48.0 64.0 64 64.0C80.0 64.0 79.0 85.4 96.2 98.4Z"/>
+    </clipPath>
+  </defs>
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="url(#agy_indigo_bg)"/>
+  <rect x="2.75" y="2.75" width="122.5" height="122.5" rx="27.25" stroke="#2D4A8C" stroke-opacity="0.10" stroke-width="1.5"/>
+  <ellipse cx="64" cy="109" rx="34" ry="5.5" fill="url(#agy_indigo_shadow)"/>
+  <g clip-path="url(#agy_indigo_clip)">
+    <path d="M96.2 98.4C102.0 102.4 109.4 98.0 103.6 90.8C84.4 71.2 88.2 21.6 64 21.6C39.8 21.6 43.6 71.2 24.4 90.8C18.6 98.0 26.0 102.4 31.8 98.4C49.0 85.4 48.0 64.0 64 64.0C80.0 64.0 79.0 85.4 96.2 98.4Z" fill="url(#agy_indigo_body)"/>
+    <path d="M96.2 98.4C102.0 102.4 109.4 98.0 103.6 90.8C84.4 71.2 88.2 21.6 64 21.6C39.8 21.6 43.6 71.2 24.4 90.8C18.6 98.0 26.0 102.4 31.8 98.4C49.0 85.4 48.0 64.0 64 64.0C80.0 64.0 79.0 85.4 96.2 98.4Z" fill="url(#agy_indigo_mint)"/>
+    <path d="M96.2 98.4C102.0 102.4 109.4 98.0 103.6 90.8C84.4 71.2 88.2 21.6 64 21.6C39.8 21.6 43.6 71.2 24.4 90.8C18.6 98.0 26.0 102.4 31.8 98.4C49.0 85.4 48.0 64.0 64 64.0C80.0 64.0 79.0 85.4 96.2 98.4Z" fill="url(#agy_indigo_coral)"/>
+    <ellipse cx="56" cy="36" rx="18" ry="26" transform="rotate(-14 56 36)" fill="url(#agy_indigo_spec)"/>
+    <path d="M96.2 98.4C102.0 102.4 109.4 98.0 103.6 90.8C84.4 71.2 88.2 21.6 64 21.6C39.8 21.6 43.6 71.2 24.4 90.8C18.6 98.0 26.0 102.4 31.8 98.4C49.0 85.4 48.0 64.0 64 64.0C80.0 64.0 79.0 85.4 96.2 98.4Z" stroke="#FFFFFF" stroke-opacity="0.52" stroke-width="2.4"/>
+  </g>
+  <path d="M47.4 75.2C52.6 67.6 57.5 65.4 64 65.4C70.5 65.4 75.4 67.6 80.6 75.2" stroke="#FFFFFF" stroke-opacity="0.72" stroke-width="1.9" stroke-linecap="round"/>
+</svg>
