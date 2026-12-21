@@ -1373,10 +1373,10 @@ function extractFirstWorkspacePath(rawJson: string): string {
 }
 
 function parseSqliteTimestamp(raw: string): number {
-  if (!raw) return Date.now();
+  if (!raw) return 0;
   const normalized = raw.includes("T") ? raw : raw.replace(" ", "T");
   const ms = Date.parse(normalized);
-  return Number.isNaN(ms) ? Date.now() : ms;
+  return Number.isNaN(ms) ? 0 : ms;
 }
 
 function detectLanguage(filePath: string): string {

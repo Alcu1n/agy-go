@@ -589,7 +589,7 @@ export class AntigravityAdapter {
         title: existing?.title && existing.title !== "新对话" && existing.title !== "未命名对话"
           ? existing.title
           : (stripHandoffTitlePrefix(row.title) || existing?.title || "未命名对话"),
-        summary: row.preview || existing?.summary || "",
+        summary: existing?.summary || row.preview || "",
         runState,
         model: existing?.model || this.store.getHostSettings().defaultModel,
         effort: existing?.effort || this.store.getHostSettings().defaultEffort,
@@ -599,8 +599,8 @@ export class AntigravityAdapter {
         tags: existing?.tags || [],
         groupId: row.groupId || existing?.groupId || "",
         latestSequence: existing?.latestSequence || 0,
-        createdAtMs: existing?.createdAtMs || row.lastModifiedMs,
-        updatedAtMs: Math.max(existing?.updatedAtMs || 0, row.lastModifiedMs),
+        createdAtMs: existing?.createdAtMs || row.lastModifiedMs || Date.now(),
+        updatedAtMs: Math.max(existing?.updatedAtMs || 0, row.lastModifiedMs || existing?.updatedAtMs || Date.now()),
         source: "acp"
       };
       this.store.upsertConversation(conv);
@@ -667,6 +667,12 @@ export class AntigravityAdapter {
             const prevState = existing?.runState;
             const itemTitle = stripHandoffTitlePrefix(item.annotations?.title || "");
 
+            const parsedCreate = item.metadata?.createTime ? Date.parse(item.metadata.createTime) : NaN;
+            const parsedUpdate = item.state?.updateTime ? Date.parse(item.state.updateTime) : NaN;
+            const fallbackTs = dbRow?.lastModifiedMs || existing?.updatedAtMs || Date.now();
+            const safeCreateMs = existing?.createdAtMs || (!Number.isNaN(parsedCreate) && parsedCreate > 0 ? parsedCreate : fallbackTs);
+            const safeUpdateMs = !Number.isNaN(parsedUpdate) && parsedUpdate > 0 ? parsedUpdate : fallbackTs;
+
             const conv: Conversation = {
               id: convId,
               projectId: existing?.projectId || dbRow?.projectId || "outside-of-project",
@@ -681,8 +687,8 @@ export class AntigravityAdapter {
               tags: item.metadata?.tags || existing?.tags || [],
               groupId: item.annotations?.conversationGroupId || existing?.groupId || "",
               latestSequence: existing?.latestSequence || 0,
-              createdAtMs: existing?.createdAtMs || (item.metadata?.createTime ? Date.parse(item.metadata.createTime) : Date.now()),
-              updatedAtMs: Math.max(existing?.updatedAtMs || 0, item.state?.updateTime ? Date.parse(item.state.updateTime) : Date.now()),
+              createdAtMs: safeCreateMs,
+              updatedAtMs: Math.max(existing?.updatedAtMs || 0, safeUpdateMs),
               source: "acp"
             };
             this.store.upsertConversation(conv);

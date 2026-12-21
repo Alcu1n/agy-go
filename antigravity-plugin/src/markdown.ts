@@ -10,30 +10,29 @@ export function escapeHtml(raw: string): string {
 }
 
 function renderInline(raw: string): string {
-  // Split out inline code spans first so markdown syntax inside code is untouched
-  const parts = raw.split(/(`[^`\n]+`)/g);
-  return parts
-    .map((part) => {
-      if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
-        return `<code class="md-inline-code">${escapeHtml(part.slice(1, -1))}</code>`;
-      }
-      let s = escapeHtml(part);
-      // Markdown links [text](url) — allow only safe http(s) or display plain badge for file://
-      s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label: string, url: string) => {
-        if (/^https?:\/\//i.test(url)) {
-          return `<a class="md-link" href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
-        }
-        return `<span class="md-file-ref" title="${url}">${label}</span>`;
-      });
-      // Bold **text**
-      s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-      // Italic *text*
-      s = s.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1<em>$2</em>");
-      // Strikethrough ~~text~~
-      s = s.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
-      return s;
-    })
-    .join("");
+  // Replace inline code spans with placeholders first so **bold `code`** and [`code`](url) work cleanly
+  const codeSpans: string[] = [];
+  const withPlaceholders = raw.replace(/`([^`\n]+)`/g, (_m, inner: string) => {
+    const idx = codeSpans.push(`<code class="md-inline-code">${escapeHtml(inner)}</code>`) - 1;
+    return `\u0000CODE${idx}\u0000`;
+  });
+
+  let s = escapeHtml(withPlaceholders);
+  // Markdown links [text](url) — allow only safe http(s) or display plain badge for file://
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label: string, url: string) => {
+    if (/^https?:\/\//i.test(url)) {
+      return `<a class="md-link" href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    }
+    return `<span class="md-file-ref" title="${url}">${label}</span>`;
+  });
+  // Bold **text**
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  // Italic *text*
+  s = s.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1<em>$2</em>");
+  // Strikethrough ~~text~~
+  s = s.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
+
+  return s.replace(/\u0000CODE(\d+)\u0000/g, (_m, idxStr: string) => codeSpans[Number(idxStr)] || "");
 }
 
 /**
@@ -90,11 +89,12 @@ export function renderMarkdown(source: string): string {
       continue;
     }
 
-    // Heading
-    const headingMatch = /^(#{1,4})\s+(.+)$/.exec(line);
+    // Heading (h1-h6)
+    const headingMatch = /^(#{1,6})\s+(.+)$/.exec(line);
     if (headingMatch) {
       const level = headingMatch[1].length;
-      out.push(`<h${level} class="md-h md-h${level}">${renderInline(headingMatch[2].trim())}</h${level}>`);
+      const clsLevel = Math.min(4, level);
+      out.push(`<h${level} class="md-h md-h${clsLevel}">${renderInline(headingMatch[2].trim())}</h${level}>`);
       i++;
       continue;
     }
@@ -179,7 +179,7 @@ export function renderMarkdown(source: string): string {
       i < lines.length &&
       lines[i].trim() &&
       !/^(`{3,}|~{3,})/.test(lines[i]) &&
-      !/^(#{1,4})\s+/.test(lines[i]) &&
+      !/^(#{1,6})\s+/.test(lines[i]) &&
       !/^\s*[-*+]\s+/.test(lines[i]) &&
       !/^\s*\d+\.\s+/.test(lines[i]) &&
       !/^\s*>\s?/.test(lines[i]) &&

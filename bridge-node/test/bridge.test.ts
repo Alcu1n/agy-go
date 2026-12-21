@@ -1014,6 +1014,20 @@ async function handleMessage(msg) {
       assert.equal(cliServerUpdates.length, 1);
       assert.equal(cliServerUpdates[0].conversationId, conv1.id);
 
+      // Verify repeated syncCliState() polling does NOT cause spurious workspaceVersion churn when nothing changed
+      await liveServer.adapter.syncCliState();
+      await new Promise((r) => setTimeout(r, 180));
+      let churnCount = 0;
+      const unsubChurn = liveServer.store.subscribeWorkspace(() => {
+        churnCount++;
+      });
+      await liveServer.adapter.syncCliState();
+      await new Promise((r) => setTimeout(r, 180));
+      await liveServer.adapter.syncCliState();
+      await new Promise((r) => setTimeout(r, 180));
+      unsubChurn();
+      assert.equal(churnCount, 0, "Idle syncCliState polling must not emit spurious workspace changes");
+
       // Verify Desktop Workbench loopback APIs (snapshot + long-poll events wakeup + export-payload + MCP server tools)
       const { port: livePort } = await liveServer.start();
       const liveBase = `http://127.0.0.1:${livePort}`;

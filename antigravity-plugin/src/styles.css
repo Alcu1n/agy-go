@@ -1,58 +1,79 @@
 :root {
-  color-scheme: dark light;
-  --bg-canvas: var(--color-background-primary, #101217);
-  --bg-sidebar: var(--color-background-secondary, #151820);
-  --bg-elevated: var(--color-background-tertiary, #1b1f2a);
-  --bg-hover: rgba(255, 255, 255, 0.055);
-  --bg-active: rgba(79, 134, 247, 0.14);
-  --bg-user-bubble: rgba(79, 134, 247, 0.13);
-  --bg-code: #0c0e13;
+  color-scheme: dark;
+  /* Guaranteed 100% opaque surface tokens (reconciled dynamically from host theme in transport.ts) */
+  --wb-bg-canvas: #101217;
+  --wb-bg-sidebar: #151820;
+  --wb-bg-surface: #1b1f2a;
+  --wb-bg-popover: #1e2330;
+  --wb-bg-dialog: #1d222e;
+  --wb-bg-input: #0e1016;
+  --wb-bg-code: #0c0e13;
+  --wb-row-hover-solid: #1e222d;
+  --wb-row-selected-solid: #1e2b45;
+
+  --bg-canvas: var(--wb-bg-canvas);
+  --bg-sidebar: var(--wb-bg-sidebar);
+  --bg-elevated: var(--wb-bg-surface);
+  --bg-hover: rgba(255, 255, 255, 0.065);
+  --bg-active: rgba(79, 134, 247, 0.16);
+  --bg-user-bubble: rgba(79, 134, 247, 0.14);
+  --bg-code: var(--wb-bg-code);
 
   --fg-primary: var(--color-text-primary, #eef1f7);
   --fg-secondary: var(--color-text-secondary, #9aa4b5);
-  --fg-tertiary: var(--color-text-tertiary, #747e91);
+  --fg-tertiary: var(--color-text-tertiary, #798499);
   --fg-inverse: #ffffff;
 
-  --border-subtle: var(--color-border-primary, rgba(255, 255, 255, 0.085));
-  --border-strong: rgba(255, 255, 255, 0.16);
+  --border-subtle: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.19);
 
   --accent: #4f86f7;
   --accent-hover: #6396ff;
-  --accent-soft: rgba(79, 134, 247, 0.16);
+  --accent-soft: rgba(79, 134, 247, 0.18);
 
   --ok: #2fbf7c;
-  --ok-soft: rgba(47, 191, 124, 0.14);
+  --ok-soft: rgba(47, 191, 124, 0.15);
   --warn: #e09f3e;
-  --warn-soft: rgba(224, 159, 62, 0.16);
+  --warn-soft: rgba(224, 159, 62, 0.17);
   --danger: #eb5757;
-  --danger-soft: rgba(235, 87, 87, 0.15);
+  --danger-soft: rgba(235, 87, 87, 0.16);
 
-  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.36);
+  --shadow-popover: 0 18px 44px rgba(0, 0, 0, 0.56), 0 2px 8px rgba(0, 0, 0, 0.34);
   --radius-sm: 6px;
   --radius-md: 10px;
   --radius-lg: 14px;
 
-  --font-sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", system-ui, sans-serif);
+  --wb-font-sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", system-ui, sans-serif);
   --font-mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
 }
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --bg-canvas: var(--color-background-primary, #fcfcfd);
-  --bg-sidebar: var(--color-background-secondary, #f3f5f8);
-  --bg-elevated: var(--color-background-tertiary, #ffffff);
-  --bg-hover: rgba(15, 23, 42, 0.05);
-  --bg-active: rgba(37, 99, 235, 0.1);
+  --wb-bg-canvas: #fcfcfd;
+  --wb-bg-sidebar: #f3f5f8;
+  --wb-bg-surface: #ffffff;
+  --wb-bg-popover: #ffffff;
+  --wb-bg-dialog: #ffffff;
+  --wb-bg-input: #ffffff;
+  --wb-bg-code: #f1f4f8;
+  --wb-row-hover-solid: #e7ebf2;
+  --wb-row-selected-solid: #dde7fb;
+
+  --bg-canvas: var(--wb-bg-canvas);
+  --bg-sidebar: var(--wb-bg-sidebar);
+  --bg-elevated: var(--wb-bg-surface);
+  --bg-hover: rgba(15, 23, 42, 0.055);
+  --bg-active: rgba(37, 99, 235, 0.11);
   --bg-user-bubble: rgba(37, 99, 235, 0.09);
-  --bg-code: #f1f4f8;
+  --bg-code: var(--wb-bg-code);
 
   --fg-primary: var(--color-text-primary, #111827);
   --fg-secondary: var(--color-text-secondary, #4b5563);
   --fg-tertiary: var(--color-text-tertiary, #6b7280);
   --fg-inverse: #ffffff;
 
-  --border-subtle: var(--color-border-primary, rgba(15, 23, 42, 0.095));
-  --border-strong: rgba(15, 23, 42, 0.18);
+  --border-subtle: rgba(15, 23, 42, 0.1);
+  --border-strong: rgba(15, 23, 42, 0.2);
 
   --accent: #2563eb;
   --accent-hover: #1d4ed8;
@@ -65,7 +86,7 @@
   --danger: #dc2626;
   --danger-soft: rgba(220, 38, 38, 0.1);
 
-  --shadow-popover: 0 12px 28px rgba(15, 23, 42, 0.14);
+  --shadow-popover: 0 16px 38px rgba(15, 23, 42, 0.18), 0 2px 8px rgba(15, 23, 42, 0.08);
 }
 
 *, *::before, *::after {
@@ -80,7 +101,7 @@ html, body {
   overflow: hidden;
   background: var(--bg-canvas);
   color: var(--fg-primary);
-  font-family: var(--font-sans);
+  font-family: var(--wb-font-sans);
   font-size: 13.5px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
@@ -409,17 +430,37 @@ button:disabled {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 7px 8px;
+  min-height: 36px;
+  padding: 6px 8px;
   border-radius: 8px;
-  transition: background-color 120ms ease;
+  overflow: hidden;
+  transition: background-color 110ms ease;
 }
 
 .conv-row:hover {
-  background: var(--bg-hover);
+  background: var(--wb-row-hover-solid);
 }
 
 .conv-row.is-selected {
-  background: var(--bg-active);
+  background: var(--wb-row-selected-solid);
+}
+
+.conv-empty-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  color: var(--fg-tertiary);
+  text-align: left;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.conv-empty-add:hover {
+  background: var(--bg-hover);
+  color: var(--fg-secondary);
 }
 
 .conv-main-btn {
@@ -469,25 +510,41 @@ button:disabled {
   font-size: 11px;
   color: var(--fg-tertiary);
   flex-shrink: 0;
+  transition: opacity 110ms ease;
 }
 
 .conv-actions {
-  display: none;
+  position: absolute;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
   align-items: center;
   gap: 2px;
-  flex-shrink: 0;
+  padding: 2px 2px 2px 24px;
+  border-radius: 6px;
+  background: linear-gradient(90deg, transparent 0%, var(--wb-row-hover-solid) 32%, var(--wb-row-hover-solid) 100%);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 110ms ease;
+}
+
+.conv-row.is-selected .conv-actions {
+  background: linear-gradient(90deg, transparent 0%, var(--wb-row-selected-solid) 32%, var(--wb-row-selected-solid) 100%);
 }
 
 .conv-row:hover .conv-actions,
 .conv-row:focus-within .conv-actions,
 .conv-row.is-confirming .conv-actions {
-  display: flex;
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .conv-row:hover .conv-time,
 .conv-row:focus-within .conv-time,
 .conv-row.is-confirming .conv-time {
-  display: none;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .conv-act-btn {
@@ -813,7 +870,7 @@ button:disabled {
   height: 30px;
   padding: 0 12px;
   border-radius: 99px;
-  background: var(--bg-elevated);
+  background: var(--wb-bg-popover);
   border: 1px solid var(--border-strong);
   color: var(--fg-primary);
   font-size: 12px;
@@ -1337,8 +1394,9 @@ button:disabled {
   margin: 0 auto;
   padding: 12px 14px;
   border-radius: var(--radius-lg);
-  border: 1px solid color-mix(in srgb, var(--warn) 42%, transparent);
-  background: var(--bg-elevated);
+  border: 1px solid color-mix(in srgb, var(--warn) 46%, var(--border-strong));
+  background: var(--wb-bg-popover);
+  box-shadow: var(--shadow-popover);
   display: flex;
   flex-direction: column;
   gap: 9px;
@@ -1463,31 +1521,32 @@ button:disabled {
   transition: border-color 150ms ease;
 }
 
-/* @ Mention & / Slash Autocomplete Popover */
+/* @ Mention & / Slash Autocomplete Popover (100% opaque elevated surface) */
 .ac-popover {
   position: absolute;
   left: 0;
   right: 0;
   bottom: calc(100% + 8px);
-  max-height: 310px;
+  max-height: 320px;
   border-radius: var(--radius-lg);
   border: 1px solid var(--border-strong);
-  background: var(--bg-elevated);
+  background: var(--wb-bg-popover);
   box-shadow: var(--shadow-popover);
   display: flex;
   flex-direction: column;
   overflow: hidden;
   z-index: 45;
+  isolation: isolate;
 }
 
 .ac-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  padding: 7px 10px;
+  gap: 8px;
+  padding: 8px 10px;
   border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-sidebar);
+  background: var(--wb-bg-sidebar);
   flex-shrink: 0;
   overflow-x: auto;
 }
@@ -1546,10 +1605,9 @@ button:disabled {
   padding: 7px 9px;
   border-radius: 8px;
   text-align: left;
-  transition: background-color 100ms ease;
+  transition: background-color 90ms ease;
 }
 
-.ac-item:hover,
 .ac-item.is-active {
   background: var(--bg-active);
 }
@@ -1560,7 +1618,7 @@ button:disabled {
   border-radius: 6px;
   display: grid;
   place-items: center;
-  background: var(--bg-sidebar);
+  background: var(--wb-bg-sidebar);
   color: var(--fg-secondary);
   flex-shrink: 0;
 }
@@ -1709,7 +1767,7 @@ dialog.wb-project-dialog {
   padding: 0 10px;
   border-radius: 8px;
   border: 1px solid var(--border-subtle);
-  background: var(--bg-canvas);
+  background: var(--wb-bg-input);
   font-size: 13px;
   color: var(--fg-primary);
   outline: none;
@@ -1735,7 +1793,7 @@ dialog.wb-project-dialog {
   padding: 0 8px;
   border-radius: 99px;
   border: 1px solid var(--border-subtle);
-  background: var(--bg-sidebar);
+  background: var(--wb-bg-sidebar);
   font-size: 11.5px;
   color: var(--fg-secondary);
   max-width: 220px;
@@ -1752,7 +1810,7 @@ dialog.wb-project-dialog {
 .dir-browser {
   border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: var(--bg-canvas);
+  background: var(--wb-bg-input);
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -1762,11 +1820,34 @@ dialog.wb-project-dialog {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 8px;
+  padding: 7px 8px;
   border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-sidebar);
+  background: var(--wb-bg-sidebar);
   font-size: 11.5px;
   color: var(--fg-secondary);
+}
+
+.dir-filter-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--wb-bg-input);
+  color: var(--fg-tertiary);
+}
+
+.dir-filter-wrap input {
+  width: 100%;
+  border: none;
+  outline: none;
+  background: transparent;
+  font-size: 12px;
+  color: var(--fg-primary);
+}
+
+.dir-filter-wrap input::placeholder {
+  color: var(--fg-tertiary);
 }
 
 .dir-browser-path {
@@ -1951,7 +2032,7 @@ dialog.wb-project-dialog {
   padding: 0 24px 0 9px;
   border-radius: 7px;
   border: 1px solid var(--border-subtle);
-  background-color: var(--bg-elevated);
+  background-color: var(--wb-bg-surface);
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238b95a7' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 7px center;
@@ -1964,6 +2045,11 @@ dialog.wb-project-dialog {
   text-overflow: ellipsis;
   white-space: nowrap;
   transition: border-color 140ms ease;
+}
+
+.compact-select option {
+  background-color: var(--wb-bg-dialog);
+  color: var(--fg-primary);
 }
 
 .compact-select:hover {
@@ -2153,22 +2239,31 @@ dialog.wb-project-dialog {
   50% { opacity: 0.85; }
 }
 
-/* ==================== Dialogs (Pairing & Image Lightbox) ==================== */
+/* ==================== Dialogs (100% opaque Pairing, Project & Lightbox) ==================== */
 
 dialog.wb-dialog {
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
-  background: var(--bg-elevated);
+  background: var(--wb-bg-dialog);
   color: var(--fg-primary);
   padding: 0;
+  margin: auto;
   max-width: 440px;
+  max-height: calc(100vh - 32px);
   width: calc(100vw - 32px);
   box-shadow: var(--shadow-popover);
+  overflow: hidden;
+  isolation: isolate;
+}
+
+dialog.wb-dialog[open] {
+  display: flex;
+  flex-direction: column;
 }
 
 dialog.wb-dialog::backdrop {
-  background: rgba(0, 0, 0, 0.54);
-  backdrop-filter: blur(3px);
+  background: rgba(0, 0, 0, 0.62);
+  backdrop-filter: blur(4px);
 }
 
 .dlg-head {
@@ -2177,6 +2272,8 @@ dialog.wb-dialog::backdrop {
   justify-content: space-between;
   padding: 13px 16px;
   border-bottom: 1px solid var(--border-subtle);
+  background: var(--wb-bg-sidebar);
+  flex-shrink: 0;
 }
 
 .dlg-title {
@@ -2190,6 +2287,10 @@ dialog.wb-dialog::backdrop {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  background: var(--wb-bg-dialog);
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .qr-block {
@@ -2262,7 +2363,7 @@ dialog.wb-lightbox img {
   transform: translateX(-50%) translateY(10px);
   padding: 8px 14px;
   border-radius: 99px;
-  background: var(--bg-elevated);
+  background: var(--wb-bg-popover);
   border: 1px solid var(--border-strong);
   color: var(--fg-primary);
   font-size: 12.5px;
@@ -2315,6 +2416,7 @@ dialog.wb-lightbox img {
 
   .action-chip .chip-label,
   .composer-hint,
+  .ac-kbd-hint,
   .mh-sub-extra {
     display: none;
   }

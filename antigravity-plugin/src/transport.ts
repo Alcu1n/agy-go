@@ -252,6 +252,135 @@ function extractStructured<T>(res: unknown): T {
   return ({ ok: false, error: "Empty tool response" } as unknown) as T;
 }
 
+type RGBA = { r: number; g: number; b: number; a: number };
+
+let colorProbeEl: HTMLDivElement | null = null;
+
+function resolveCssColor(expr: string): RGBA | null {
+  if (!expr) return null;
+  if (!colorProbeEl) {
+    colorProbeEl = document.createElement("div");
+    colorProbeEl.style.cssText = "position:fixed;width:0;height:0;opacity:0;pointer-events:none;z-index:-1;";
+    document.body.appendChild(colorProbeEl);
+  }
+  colorProbeEl.style.backgroundColor = "";
+  colorProbeEl.style.backgroundColor = expr;
+  const computed = getComputedStyle(colorProbeEl).backgroundColor;
+  const match = computed.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[\s,/]+([\d.]+))?\s*\)/i);
+  if (!match) return null;
+  return {
+    r: Math.round(Number(match[1])),
+    g: Math.round(Number(match[2])),
+    b: Math.round(Number(match[3])),
+    a: match[4] !== undefined ? Number(match[4]) : 1,
+  };
+}
+
+function compositeOver(fg: RGBA, bg: RGBA): RGBA {
+  const a = Math.max(0, Math.min(1, fg.a));
+  return {
+    r: Math.round(fg.r * a + bg.r * (1 - a)),
+    g: Math.round(fg.g * a + bg.g * (1 - a)),
+    b: Math.round(fg.b * a + bg.b * (1 - a)),
+    a: 1,
+  };
+}
+
+function shiftLightness(c: RGBA, delta: number): RGBA {
+  const clamp = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
+  return { r: clamp(c.r + delta), g: clamp(c.g + delta), b: clamp(c.b + delta), a: 1 };
+}
+
+function rgbCss(c: RGBA): string {
+  return `rgb(${c.r}, ${c.g}, ${c.b})`;
+}
+
+function relativeLuminance(c: RGBA): number {
+  return (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) / 255;
+}
+
+/**
+ * Guarantees that every surface, dialog, and popover token resolves to a 100% opaque,
+ * high-contrast solid color even when the Antigravity Desktop host supplies transparent
+ * or low-alpha `--color-background-*` CSS variables (e.g. vibrancy / translucent themes).
+ */
+export function reconcileHostSurfaceTokens(explicitTheme?: string): "light" | "dark" {
+  const root = document.documentElement;
+  const hostPrimary = resolveCssColor("var(--color-background-primary)");
+  const hostSecondary = resolveCssColor("var(--color-background-secondary)");
+  const hostTertiary = resolveCssColor("var(--color-background-tertiary)");
+  const hostText = resolveCssColor("var(--color-text-primary)");
+
+  let theme: "light" | "dark";
+  if (explicitTheme === "light" || explicitTheme === "dark") {
+    theme = explicitTheme;
+  } else if (root.dataset.theme === "light" || root.dataset.theme === "dark") {
+    theme = root.dataset.theme;
+  } else if (hostPrimary && hostPrimary.a >= 0.5) {
+    theme = relativeLuminance(hostPrimary) > 0.55 ? "light" : "dark";
+  } else if (hostText && hostText.a >= 0.5) {
+    theme = relativeLuminance(hostText) < 0.45 ? "light" : "dark";
+  } else {
+    theme = window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  }
+
+  root.dataset.theme = theme;
+  const isLight = theme === "light";
+
+  const fallbackCanvas: RGBA = isLight ? { r: 252, g: 252, b: 253, a: 1 } : { r: 16, g: 18, b: 23, a: 1 };
+  const fallbackSidebar: RGBA = isLight ? { r: 243, g: 245, b: 248, a: 1 } : { r: 21, g: 24, b: 32, a: 1 };
+  const fallbackElevated: RGBA = isLight ? { r: 255, g: 255, b: 255, a: 1 } : { r: 29, g: 33, b: 44, a: 1 };
+
+  const solidCanvas = hostPrimary && hostPrimary.a > 0.02
+    ? (hostPrimary.a >= 0.98 ? hostPrimary : compositeOver(hostPrimary, fallbackCanvas))
+    : fallbackCanvas;
+
+  const solidSidebar = hostSecondary && hostSecondary.a > 0.02
+    ? (hostSecondary.a >= 0.98 ? hostSecondary : compositeOver(hostSecondary, solidCanvas))
+    : (hostPrimary && hostPrimary.a >= 0.98 ? shiftLightness(solidCanvas, isLight ? -7 : 6) : fallbackSidebar);
+
+  // Popovers & dialogs MUST be 100% opaque and visually elevated above the canvas
+  let solidElevated: RGBA;
+  if (hostTertiary && hostTertiary.a >= 0.98) {
+    solidElevated = hostTertiary;
+  } else if (hostTertiary && hostTertiary.a > 0.04) {
+    solidElevated = compositeOver(hostTertiary, solidCanvas);
+  } else {
+    solidElevated = isLight ? fallbackElevated : shiftLightness(solidCanvas, 12);
+  }
+
+  // Ensure elevated popover/dialog is clearly distinct from canvas in dark mode
+  if (!isLight) {
+    const lumDiff = Math.abs(relativeLuminance(solidElevated) - relativeLuminance(solidCanvas));
+    if (lumDiff < 0.03) {
+      solidElevated = shiftLightness(solidCanvas, 14);
+    }
+  } else if (relativeLuminance(solidElevated) < 0.92) {
+    solidElevated = fallbackElevated;
+  }
+
+  const solidPopover = isLight ? fallbackElevated : shiftLightness(solidElevated, 3);
+  const solidInput = isLight ? { r: 255, g: 255, b: 255, a: 1 } : shiftLightness(solidCanvas, -2);
+  const solidCode = isLight ? { r: 241, g: 244, b: 248, a: 1 } : shiftLightness(solidCanvas, -5);
+
+  root.style.setProperty("--wb-bg-canvas", rgbCss(solidCanvas));
+  root.style.setProperty("--wb-bg-sidebar", rgbCss(solidSidebar));
+  root.style.setProperty("--wb-bg-surface", rgbCss(solidElevated));
+  root.style.setProperty("--wb-bg-popover", rgbCss(solidPopover));
+  root.style.setProperty("--wb-bg-dialog", rgbCss(solidPopover));
+  root.style.setProperty("--wb-bg-input", rgbCss(solidInput));
+  root.style.setProperty("--wb-bg-code", rgbCss(solidCode));
+  // Solid hover/selected row backgrounds so floating action overlay blends seamlessly without transparency seams
+  const solidRowHover = isLight ? shiftLightness(solidSidebar, -11) : shiftLightness(solidSidebar, 11);
+  const solidRowSelected = isLight
+    ? compositeOver({ r: 37, g: 99, b: 235, a: 0.12 }, solidSidebar)
+    : compositeOver({ r: 79, g: 134, b: 247, a: 0.17 }, solidSidebar);
+  root.style.setProperty("--wb-row-hover-solid", rgbCss(solidRowHover));
+  root.style.setProperty("--wb-row-selected-solid", rgbCss(solidRowSelected));
+
+  return theme;
+}
+
 export interface WorkbenchTransportHooks {
   onInitialPayload?: (payload: WorkspaceSnapshot) => void;
   onThemeChange?: (theme: "light" | "dark") => void;
@@ -279,8 +408,8 @@ export class WorkbenchTransport {
     // Allow explicit theme preview query param in standalone loopback mode
     const queryTheme = new URLSearchParams(window.location.search).get("theme");
     if (queryTheme === "light" || queryTheme === "dark") {
-      document.documentElement.dataset.theme = queryTheme;
-      hooks.onThemeChange?.(queryTheme);
+      const applied = reconcileHostSurfaceTokens(queryTheme);
+      hooks.onThemeChange?.(applied);
     }
 
     this.app.ontoolresult = (result) => {
@@ -293,21 +422,19 @@ export class WorkbenchTransport {
     this.app.onhostcontextchanged = (ctx) => {
       if (ctx.theme) {
         applyDocumentTheme(ctx.theme);
-        document.documentElement.dataset.theme = ctx.theme;
-        hooks.onThemeChange?.(ctx.theme === "light" ? "light" : "dark");
       }
       if (ctx.styles?.variables) {
         applyHostStyleVariables(ctx.styles.variables);
       }
+      const applied = reconcileHostSurfaceTokens(ctx.theme);
+      hooks.onThemeChange?.(applied);
     };
 
     const inIframe = window.parent !== window;
     if (!inIframe) {
       this.mode = "http";
-      if (!queryTheme) {
-        const prefersDark = window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? true;
-        document.documentElement.dataset.theme = prefersDark ? "dark" : "light";
-      }
+      const applied = reconcileHostSurfaceTokens(queryTheme || undefined);
+      hooks.onThemeChange?.(applied);
       return;
     }
 
@@ -320,20 +447,18 @@ export class WorkbenchTransport {
       const ctx = this.app.getHostContext();
       if (ctx?.theme) {
         applyDocumentTheme(ctx.theme);
-        document.documentElement.dataset.theme = ctx.theme;
-        hooks.onThemeChange?.(ctx.theme === "light" ? "light" : "dark");
       }
       if (ctx?.styles?.variables) {
         applyHostStyleVariables(ctx.styles.variables);
       }
+      const applied = reconcileHostSurfaceTokens(ctx?.theme);
+      hooks.onThemeChange?.(applied);
       const caps = this.app.getHostCapabilities();
       this.canSendNativeMessage = Boolean(caps?.message);
     } catch {
       this.mode = "http";
-      if (!queryTheme) {
-        const prefersDark = window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? true;
-        document.documentElement.dataset.theme = prefersDark ? "dark" : "light";
-      }
+      const applied = reconcileHostSurfaceTokens(queryTheme || undefined);
+      hooks.onThemeChange?.(applied);
     }
   }
 

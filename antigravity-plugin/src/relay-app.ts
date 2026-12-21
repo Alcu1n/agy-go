@@ -81,8 +81,31 @@ let workspaceVersion = 0;
 let activeConvId = "";
 let activeTab: "chat" | "diff" = "chat";
 let searchQuery = "";
-const collapsedProjects = new Set<string>();
-let initializedCollapse = false;
+const COLLAPSED_STORAGE_KEY = "agy-go:collapsed-projects:v1";
+function loadCollapsedProjects(): Set<string> {
+  try {
+    const raw = window.localStorage?.getItem(COLLAPSED_STORAGE_KEY);
+    if (raw) {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) return new Set(arr.map(String));
+    }
+  } catch {
+    // ignore sandboxed storage errors
+  }
+  return new Set<string>();
+}
+function saveCollapsedProjects() {
+  try {
+    window.localStorage?.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify(Array.from(collapsedProjects)));
+  } catch {
+    // ignore
+  }
+}
+
+const collapsedProjects = loadCollapsedProjects();
+let initializedCollapse = collapsedProjects.size > 0;
+let lastSidebarHtml = "";
+let lastTimelineRenderKey = "";
 
 let renamingConvId: string | null = null;
 let confirmingDeleteId: string | null = null;
@@ -136,6 +159,7 @@ let projDlgTab: "existing" | "create" = "existing";
 let projDlgBusy = false;
 let dirBrowserLoading = false;
 let dirBrowserData: BrowseHostDirectoriesResult | null = null;
+let dirFilterQuery = "";
 let existingPathDraft = "";
 let createNameDraft = "";
 let createParentDraft = "";
@@ -683,6 +707,99 @@ function bindStaticEvents() {
     }
   });
 
+  // Sync hover highlight with activeIndex without re-rendering DOM so mouse + Enter stay unified
+  acPopoverEl.addEventListener("mousemove", (e) => {
+    if (!acState.open) return;
+    const itemBtn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-ac-idx]");
+    if (!itemBtn) return;
+    const idx = Number(itemBtn.dataset.acIdx);
+    if (Number.isNaN(idx) || idx === acState.activeIndex) return;
+    acState.activeIndex = idx;
+    acPopoverEl.querySelectorAll<HTMLButtonElement>(".ac-item").forEach((el) => {
+      const isAct = Number(el.dataset.acIdx) === idx;
+      el.classList.toggle("is-active", isAct);
+      el.setAttribute("aria-selected", String(isAct));
+    });
+  });
+
+  // Delegated sidebar tree interactions (bound once so incremental updates never churn listeners or hover state)
+  sbTreeEl.addEventListener("click", (e) => {
+    const target = e.target as HTMLElement;
+    const retryBtn = target.closest<HTMLButtonElement>("#btn-retry-conn");
+    if (retryBtn) {
+      void refreshFullSnapshot(true);
+      return;
+    }
+
+    const pinBtn = target.closest<HTMLButtonElement>("[data-pin-conv]");
+    if (pinBtn) {
+      e.stopPropagation();
+      const cid = pinBtn.dataset.pinConv!;
+      const conv = conversations.find((c) => c.id === cid);
+      if (conv) void handleUpdateConv(cid, { pinned: !conv.pinned });
+      return;
+    }
+
+    const renameBtn = target.closest<HTMLButtonElement>("[data-rename-conv]");
+    if (renameBtn) {
+      e.stopPropagation();
+      const cid = renameBtn.dataset.renameConv!;
+      void selectConversation(cid).then(() => {
+        renamingConvId = cid;
+        renderHeader();
+      });
+      return;
+    }
+
+    const delBtn = target.closest<HTMLButtonElement>("[data-del-conv]");
+    if (delBtn) {
+      e.stopPropagation();
+      const cid = delBtn.dataset.delConv!;
+      if (confirmingDeleteId !== cid) {
+        confirmingDeleteId = cid;
+        renderSidebarTree();
+        showToast("再次点击确认删除该会话");
+        window.setTimeout(() => {
+          if (confirmingDeleteId === cid) {
+            confirmingDeleteId = null;
+            renderSidebarTree();
+          }
+        }, 4000);
+        return;
+      }
+      confirmingDeleteId = null;
+      void handleDeleteConv(cid);
+      return;
+    }
+
+    const toggleProjBtn = target.closest<HTMLButtonElement>("[data-toggle-proj]");
+    if (toggleProjBtn) {
+      const pid = toggleProjBtn.dataset.toggleProj!;
+      if (collapsedProjects.has(pid)) collapsedProjects.delete(pid);
+      else collapsedProjects.add(pid);
+      saveCollapsedProjects();
+      renderSidebarTree();
+      return;
+    }
+
+    const newInProjBtn = target.closest<HTMLButtonElement>("[data-new-in-proj]");
+    if (newInProjBtn) {
+      const pid = newInProjBtn.dataset.newInProj!;
+      collapsedProjects.delete(pid);
+      saveCollapsedProjects();
+      void handleCreateConversation(pid);
+      return;
+    }
+
+    const selectBtn = target.closest<HTMLButtonElement>("[data-select-conv]");
+    if (selectBtn) {
+      const cid = selectBtn.dataset.selectConv!;
+      confirmingDeleteId = null;
+      void selectConversation(cid);
+      setDrawer(false);
+    }
+  });
+
   draftRefsEl.addEventListener("click", (e) => {
     const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-rm-ref]");
     if (!btn) return;
@@ -836,12 +953,15 @@ function renderSidebarTree() {
   renderSidebarStatus();
 
   if (!bridgeStatus?.ok && projects.length === 0) {
-    sbTreeEl.innerHTML = `
+    const errHtml = `
       <div class="empty-state" style="padding:24px 12px">
         <p class="empty-desc">无法连接本地 Bridge (127.0.0.1:47831)，请确认 Agy Go Bridge 正在运行。</p>
         <button type="button" class="btn" id="btn-retry-conn">重试连接</button>
       </div>`;
-    sbTreeEl.querySelector("#btn-retry-conn")?.addEventListener("click", () => void refreshFullSnapshot(true));
+    if (errHtml !== lastSidebarHtml) {
+      lastSidebarHtml = errHtml;
+      sbTreeEl.innerHTML = errHtml;
+    }
     return;
   }
 
@@ -870,6 +990,7 @@ function renderSidebarTree() {
         collapsedProjects.add(p.id);
       }
     });
+    saveCollapsedProjects();
   }
 
   const orderedProjects = projects.filter((p) => {
@@ -878,14 +999,18 @@ function renderSidebarTree() {
   });
 
   if (orderedProjects.length === 0) {
-    sbTreeEl.innerHTML = `
+    const emptyHtml = `
       <div class="empty-state" style="padding:28px 12px">
         <p class="empty-desc">${searchQuery ? "没有匹配的项目或会话" : "暂无 CLI 会话，点击上方 + 发起新对话"}</p>
       </div>`;
+    if (emptyHtml !== lastSidebarHtml) {
+      lastSidebarHtml = emptyHtml;
+      sbTreeEl.innerHTML = emptyHtml;
+    }
     return;
   }
 
-  sbTreeEl.innerHTML = orderedProjects
+  const nextHtml = orderedProjects
     .map((proj) => {
       const list = convByProj.get(proj.id) || [];
       const isCollapsed = !searchQuery && collapsedProjects.has(proj.id);
@@ -896,7 +1021,7 @@ function renderSidebarTree() {
         ? ""
         : `<div class="conv-list">${
             list.length === 0
-              ? `<div style="padding:5px 8px;font-size:11.5px;color:var(--fg-tertiary)">暂无对话</div>`
+              ? `<button type="button" class="conv-empty-add" data-new-in-proj="${escapeHtml(proj.id)}">${Icons.plus(12)}<span>暂无对话，点击发起</span></button>`
               : list
                   .map((c) => {
                     const isSel = c.id === activeConvId;
@@ -945,74 +1070,11 @@ function renderSidebarTree() {
     })
     .join("");
 
-  // Bind tree interactions
-  sbTreeEl.querySelectorAll<HTMLButtonElement>("[data-toggle-proj]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const pid = btn.dataset.toggleProj!;
-      if (collapsedProjects.has(pid)) collapsedProjects.delete(pid);
-      else collapsedProjects.add(pid);
-      renderSidebarTree();
-    });
-  });
-
-  sbTreeEl.querySelectorAll<HTMLButtonElement>("[data-new-in-proj]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const pid = btn.dataset.newInProj!;
-      collapsedProjects.delete(pid);
-      void handleCreateConversation(pid);
-    });
-  });
-
-  sbTreeEl.querySelectorAll<HTMLButtonElement>("[data-select-conv]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const cid = btn.dataset.selectConv!;
-      confirmingDeleteId = null;
-      void selectConversation(cid);
-      setDrawer(false);
-    });
-  });
-
-  sbTreeEl.querySelectorAll<HTMLButtonElement>("[data-pin-conv]").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const cid = btn.dataset.pinConv!;
-      const conv = conversations.find((c) => c.id === cid);
-      if (!conv) return;
-      void handleUpdateConv(cid, { pinned: !conv.pinned });
-    });
-  });
-
-  sbTreeEl.querySelectorAll<HTMLButtonElement>("[data-rename-conv]").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const cid = btn.dataset.renameConv!;
-      void selectConversation(cid).then(() => {
-        renamingConvId = cid;
-        renderHeader();
-      });
-    });
-  });
-
-  sbTreeEl.querySelectorAll<HTMLButtonElement>("[data-del-conv]").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const cid = btn.dataset.delConv!;
-      if (confirmingDeleteId !== cid) {
-        confirmingDeleteId = cid;
-        renderSidebarTree();
-        showToast("再次点击确认删除该会话");
-        window.setTimeout(() => {
-          if (confirmingDeleteId === cid) {
-            confirmingDeleteId = null;
-            renderSidebarTree();
-          }
-        }, 4000);
-        return;
-      }
-      confirmingDeleteId = null;
-      void handleDeleteConv(cid);
-    });
-  });
+  if (nextHtml === lastSidebarHtml) return;
+  const prevScroll = sbTreeEl.scrollTop;
+  lastSidebarHtml = nextHtml;
+  sbTreeEl.innerHTML = nextHtml;
+  sbTreeEl.scrollTop = prevScroll;
 }
 
 function renderQuotaFooter() {
@@ -1056,6 +1118,10 @@ function renderQuotaFooter() {
 function renderHeader() {
   const conv = getActiveConv();
   const proj = conv ? getProjectById(conv.projectId) : null;
+  // Never clobber an active inline rename input during background workspace refreshes
+  if (conv && renamingConvId === conv.id && headerEl.querySelector("#mh-rename-input")) {
+    return;
+  }
 
   if (!conv) {
     headerEl.innerHTML = `
@@ -1253,6 +1319,7 @@ function renderApprovalBar(approval: ApprovalItem | null) {
 function renderTimeline() {
   const conv = getActiveConv();
   if (!conv) {
+    lastTimelineRenderKey = "";
     approvalZoneEl.innerHTML = "";
     composerZoneEl.hidden = true;
     timelineInnerEl.innerHTML = `
@@ -1278,6 +1345,7 @@ function renderTimeline() {
   const events = eventsByConv.get(conv.id) || [];
 
   if (loadingEventsConvId === conv.id && events.length === 0) {
+    lastTimelineRenderKey = "";
     timelineInnerEl.innerHTML = `
       <div style="padding:24px 0;display:flex;flex-direction:column;gap:14px">
         <div class="skeleton-line" style="width:42%;height:14px;align-self:flex-end"></div>
@@ -1300,6 +1368,7 @@ function renderTimeline() {
   });
 
   if (entries.length === 0) {
+    lastTimelineRenderKey = "";
     const proj = getProjectById(conv.projectId);
     timelineInnerEl.innerHTML = `
       <div class="empty-state">
@@ -1439,7 +1508,11 @@ function renderTimeline() {
       </div>`);
   }
 
-  timelineInnerEl.innerHTML = htmlParts.join("");
+  const nextHtml = htmlParts.join("");
+  const renderKey = `${conv.id}::${nextHtml}`;
+  if (renderKey === lastTimelineRenderKey) return;
+  lastTimelineRenderKey = renderKey;
+  timelineInnerEl.innerHTML = nextHtml;
 
   if (stickToBottom) {
     timelineScrollEl.scrollTop = timelineScrollEl.scrollHeight;
@@ -1659,7 +1732,8 @@ function defaultParentDirectory(): string {
 async function openProjectDialog(initialTab: "existing" | "create" = "existing") {
   projDlgTab = initialTab;
   projDlgBusy = false;
-  if (!createParentDraft) {
+  dirFilterQuery = "";
+  if (!createParentDraft || isSystemRootParent(createParentDraft)) {
     createParentDraft = defaultParentDirectory();
   }
   renderProjectDialog();
@@ -1670,20 +1744,78 @@ async function openProjectDialog(initialTab: "existing" | "create" = "existing")
 
 async function loadHostDirectory(dirPath?: string) {
   dirBrowserLoading = true;
-  renderProjectDialog();
+  renderDirBrowserSlot();
   const resp = await transport.rpc<BrowseHostDirectoriesResult>("BrowseHostDirectories", {
     path: dirPath || "",
   });
   dirBrowserLoading = false;
   if (resp.ok && resp.result) {
     dirBrowserData = resp.result;
-    if (!createParentDraft) {
+    dirFilterQuery = "";
+    if (!createParentDraft || isSystemRootParent(createParentDraft)) {
       createParentDraft = resp.result.suggestedRoots[0] || resp.result.currentPath;
     }
   } else if (resp.error) {
     showToast(`读取目录失败：${resp.error}`);
   }
-  renderProjectDialog();
+  if (projDlgTab === "existing" && projectBodyEl.querySelector("#dir-browser-slot")) {
+    renderDirBrowserSlot();
+    const quickSlot = projectBodyEl.querySelector("#quick-roots-slot");
+    if (quickSlot && !quickSlot.innerHTML.trim()) {
+      renderProjectDialog();
+    }
+  } else {
+    renderProjectDialog();
+  }
+}
+
+function renderDirBrowserSlot() {
+  const slot = projectBodyEl.querySelector<HTMLElement>("#dir-browser-slot");
+  if (!slot) return;
+  const currentPath = dirBrowserData?.currentPath || "";
+  const parentPath = dirBrowserData?.parentPath || null;
+  const allDirs = dirBrowserData?.directories || [];
+  const fq = dirFilterQuery.trim().toLowerCase();
+  const dirs = fq ? allDirs.filter((d) => d.name.toLowerCase().includes(fq)) : allDirs;
+
+  const listHtml = dirBrowserLoading
+    ? `<div class="ac-empty">正在读取本机目录…</div>`
+    : dirs.length === 0
+      ? `<div class="ac-empty">${fq ? `未找到包含「${escapeHtml(dirFilterQuery)}」的子文件夹` : "当前目录没有子文件夹，可直接点击右上角「添加当前目录」"}</div>`
+      : dirs
+          .map(
+            (d) => `
+            <div class="dir-row">
+              <button type="button" class="dir-open-btn" data-dir-enter="${escapeHtml(d.path)}" title="进入 ${escapeHtml(d.path)}">
+                ${Icons.folder(14)}
+                <span class="dir-name">${escapeHtml(d.name)}</span>
+                ${d.isGitRepo ? `<span class="dir-badge">Git</span>` : ""}
+                ${d.alreadyAdded ? `<span class="dir-badge is-added">已添加</span>` : ""}
+              </button>
+              <button type="button" class="btn" style="height:24px;padding:0 9px;font-size:11.5px" data-dir-pick="${escapeHtml(d.path)}" ${projDlgBusy ? "disabled" : ""}>
+                ${d.alreadyAdded ? "打开" : "选择"}
+              </button>
+            </div>`
+          )
+          .join("");
+
+  const pathEl = slot.querySelector<HTMLElement>(".dir-browser-path");
+  const upBtn = slot.querySelector<HTMLButtonElement>("#btn-dir-up");
+  const pickCurBtn = slot.querySelector<HTMLButtonElement>("#btn-pick-current");
+  const listEl = slot.querySelector<HTMLElement>(".dir-browser-list");
+  if (pathEl && upBtn && pickCurBtn && listEl) {
+    pathEl.textContent = currentPath || "本机目录";
+    pathEl.title = currentPath;
+    upBtn.disabled = !parentPath || dirBrowserLoading;
+    upBtn.dataset.parentPath = parentPath || "";
+    pickCurBtn.disabled = !currentPath || projDlgBusy;
+    pickCurBtn.dataset.currentPath = currentPath;
+    listEl.innerHTML = listHtml;
+    const filterInp = slot.querySelector<HTMLInputElement>("#dir-filter-input");
+    if (filterInp && filterInp.value !== dirFilterQuery) {
+      filterInp.value = dirFilterQuery;
+    }
+  }
 }
 
 async function handleRegisterExistingProject(folderPath: string) {
@@ -1786,27 +1918,6 @@ function renderProjectDialog() {
   if (projDlgTab === "existing") {
     const currentPath = dirBrowserData?.currentPath || "";
     const parentPath = dirBrowserData?.parentPath || null;
-    const dirs = dirBrowserData?.directories || [];
-    const listHtml = dirBrowserLoading
-      ? `<div class="ac-empty">正在读取本机目录…</div>`
-      : dirs.length === 0
-        ? `<div class="ac-empty">当前目录没有子文件夹，可直接点击右上角「添加当前目录」</div>`
-        : dirs
-            .map(
-              (d) => `
-              <div class="dir-row">
-                <button type="button" class="dir-open-btn" data-dir-enter="${escapeHtml(d.path)}" title="进入 ${escapeHtml(d.path)}">
-                  ${Icons.folder(14)}
-                  <span class="dir-name">${escapeHtml(d.name)}</span>
-                  ${d.isGitRepo ? `<span class="dir-badge">Git</span>` : ""}
-                  ${d.alreadyAdded ? `<span class="dir-badge is-added">已添加</span>` : ""}
-                </button>
-                <button type="button" class="btn" style="height:24px;padding:0 9px;font-size:11.5px" data-dir-pick="${escapeHtml(d.path)}" ${projDlgBusy ? "disabled" : ""}>
-                  ${d.alreadyAdded ? "打开" : "选择"}
-                </button>
-              </div>`
-            )
-            .join("");
 
     projectBodyEl.innerHTML = `
       ${tabBarHtml}
@@ -1817,17 +1928,23 @@ function renderProjectDialog() {
           <button type="button" class="btn" id="btn-finder-existing" title="打开 macOS 访达选择器" ${projDlgBusy ? "disabled" : ""}>访达选择</button>
           <button type="button" class="btn btn-primary" id="btn-add-existing" ${projDlgBusy ? "disabled" : ""}>添加</button>
         </div>
-        ${quickRootsHtml}
+        <div id="quick-roots-slot">${quickRootsHtml}</div>
       </div>
 
-      <div class="dir-browser">
+      <div class="dir-browser" id="dir-browser-slot">
         <div class="dir-browser-bar">
-          <button type="button" class="icon-btn" id="btn-dir-up" style="width:24px;height:24px" title="返回上级目录" ${!parentPath || dirBrowserLoading ? "disabled" : ""}>${Icons.arrowUp(13)}</button>
+          <button type="button" class="icon-btn" id="btn-dir-up" data-parent-path="${escapeHtml(parentPath || "")}" style="width:24px;height:24px" title="返回上级目录" ${!parentPath || dirBrowserLoading ? "disabled" : ""}>${Icons.arrowUp(13)}</button>
           <span class="dir-browser-path" title="${escapeHtml(currentPath)}">${escapeHtml(currentPath || "本机目录")}</span>
-          <button type="button" class="btn btn-primary" id="btn-pick-current" style="height:24px;padding:0 9px;font-size:11.5px" ${!currentPath || projDlgBusy ? "disabled" : ""}>添加当前目录</button>
+          <button type="button" class="btn btn-primary" id="btn-pick-current" data-current-path="${escapeHtml(currentPath)}" style="height:24px;padding:0 9px;font-size:11.5px" ${!currentPath || projDlgBusy ? "disabled" : ""}>添加当前目录</button>
         </div>
-        <div class="dir-browser-list">${listHtml}</div>
+        <label class="dir-filter-wrap">
+          ${Icons.search(12)}
+          <input type="search" id="dir-filter-input" value="${escapeHtml(dirFilterQuery)}" placeholder="筛选当前目录子文件夹…" autocomplete="off" />
+        </label>
+        <div class="dir-browser-list"></div>
       </div>`;
+
+    renderDirBrowserSlot();
 
     const pathInput = projectBodyEl.querySelector<HTMLInputElement>("#proj-existing-path")!;
     pathInput.addEventListener("input", () => {
@@ -1845,7 +1962,7 @@ function renderProjectDialog() {
     });
 
     projectBodyEl.querySelector("#btn-finder-existing")?.addEventListener("click", async () => {
-      const picked = await transport.pickFolder("选择已有项目文件夹", currentPath || existingPathDraft);
+      const picked = await transport.pickFolder("选择已有项目文件夹", dirBrowserData?.currentPath || existingPathDraft);
       if (picked.ok && picked.path) {
         existingPathDraft = picked.path;
         await handleRegisterExistingProject(picked.path);
@@ -1854,33 +1971,43 @@ function renderProjectDialog() {
       }
     });
 
-    projectBodyEl.querySelector("#btn-dir-up")?.addEventListener("click", () => {
-      if (parentPath) void loadHostDirectory(parentPath);
+    const dirSlot = projectBodyEl.querySelector<HTMLElement>("#dir-browser-slot")!;
+    dirSlot.querySelector<HTMLInputElement>("#dir-filter-input")?.addEventListener("input", (e) => {
+      dirFilterQuery = (e.target as HTMLInputElement).value;
+      renderDirBrowserSlot();
     });
-
-    projectBodyEl.querySelector("#btn-pick-current")?.addEventListener("click", () => {
-      if (currentPath) void handleRegisterExistingProject(currentPath);
+    dirSlot.addEventListener("click", (e) => {
+      const t = e.target as HTMLElement;
+      const upBtn = t.closest<HTMLButtonElement>("#btn-dir-up");
+      if (upBtn && upBtn.dataset.parentPath) {
+        void loadHostDirectory(upBtn.dataset.parentPath);
+        return;
+      }
+      const pickCurBtn = t.closest<HTMLButtonElement>("#btn-pick-current");
+      if (pickCurBtn && pickCurBtn.dataset.currentPath) {
+        void handleRegisterExistingProject(pickCurBtn.dataset.currentPath);
+        return;
+      }
+      const enterBtn = t.closest<HTMLButtonElement>("[data-dir-enter]");
+      if (enterBtn) {
+        const next = enterBtn.dataset.dirEnter!;
+        existingPathDraft = next;
+        pathInput.value = next;
+        void loadHostDirectory(next);
+        return;
+      }
+      const pickBtn = t.closest<HTMLButtonElement>("[data-dir-pick]");
+      if (pickBtn) {
+        void handleRegisterExistingProject(pickBtn.dataset.dirPick!);
+      }
     });
 
     projectBodyEl.querySelectorAll<HTMLButtonElement>("[data-quick-root]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const r = btn.dataset.quickRoot!;
         existingPathDraft = r;
+        pathInput.value = r;
         void loadHostDirectory(r);
-      });
-    });
-
-    projectBodyEl.querySelectorAll<HTMLButtonElement>("[data-dir-enter]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const next = btn.dataset.dirEnter!;
-        existingPathDraft = next;
-        void loadHostDirectory(next);
-      });
-    });
-
-    projectBodyEl.querySelectorAll<HTMLButtonElement>("[data-dir-pick]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        void handleRegisterExistingProject(btn.dataset.dirPick!);
       });
     });
   } else {
@@ -1970,6 +2097,9 @@ function renderProjectDialog() {
 
     projectBodyEl.querySelector("#btn-cancel-create")?.addEventListener("click", () => projectDialogEl.close());
     projectBodyEl.querySelector("#btn-submit-create")?.addEventListener("click", () => void handleCreateNewProject());
+    if (!projDlgBusy) {
+      window.setTimeout(() => nameInput.focus(), 0);
+    }
   }
 
   projectBodyEl.querySelectorAll<HTMLButtonElement>("[data-proj-tab]").forEach((btn) => {
@@ -2363,6 +2493,7 @@ async function selectConversation(convId: string) {
   }
 
   if (isSwitch) {
+    lastTimelineRenderKey = "";
     stickToBottom = true;
     scrollBottomBtn.hidden = true;
     closeAutocomplete();
