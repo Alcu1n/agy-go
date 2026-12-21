@@ -14,6 +14,7 @@ import {
   resolveAcpModelId,
   validateLoopbackOrigin
 } from "../src/antigravity-adapter.ts";
+import { isNoiseWorkspacePath, stableProjectIdForPath } from "../src/workspace-engine.ts";
 import { classifyRisk } from "../src/security.ts";
 
 describe("Agy-Go Bridge Daemon E2E", () => {
@@ -213,41 +214,27 @@ describe("Agy-Go Bridge Daemon E2E", () => {
     assert.equal(resolveAcpModelId("Gemini 4 Carbon", "xhigh", available), "gemini-4-carbon-high");
     assert.equal(resolveAcpModelId("Claude Opus 4.5", "high", available), "claude-opus-5-5-high");
 
-    // Verify Desktop MCP App live relay pull/ack endpoints
-    const pullPromise = fetch(`${baseUrl}/v1/admin/desktop-relay/pull`, {
+    // Verify legacy desktop-relay endpoints remain graceful no-ops in CLI single-engine mode
+    const pullResp = await (await fetch(`${baseUrl}/v1/admin/desktop-relay/pull`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ relayId: "relay_test_1", conversationId: created.id, canSendMessage: true })
-    }).then((r) => r.json() as Promise<{ ok: boolean; command: { commandId: string; text: string } | null }>);
-
-    // Wait briefly so relay registers active heartbeat
-    await new Promise((r) => setTimeout(r, 80));
-    assert.equal(server.adapter.hasActiveDesktopRelay(created.id), true);
+    })).json() as { ok: boolean; command: unknown; status: { engineMode: string } };
+    assert.equal(pullResp.ok, true);
+    assert.equal(pullResp.command, null);
+    assert.equal(pullResp.status.engineMode, "demo");
     const checkResp = await (await fetch(`${baseUrl}/v1/admin/desktop-relay/check?conversationId=${encodeURIComponent(created.id)}`)).json() as {
       ok: boolean;
       relayConnected: boolean;
     };
     assert.equal(checkResp.ok, true);
-    assert.equal(checkResp.relayConnected, true);
-    const adminWithRelay = await (await fetch(`${baseUrl}/v1/admin/status`)).json() as { desktopRelays: Array<{ relayId: string }> };
-    assert.ok(adminWithRelay.desktopRelays.some((r) => r.relayId === "relay_test_1"));
-
-    // Dispatch a command directly through desktop relay and verify immediate delivery + ACK
-    const dispatchTask = (server.adapter as unknown as {
-      dispatchViaDesktopMcpRelay: (conv: unknown, turnId: string, text: string, refs: unknown[]) => Promise<void>;
-    }).dispatchViaDesktopMcpRelay(server.store.getConversation(created.id), "turn_relay_test", "hello desktop", []);
-
-    const pulled = await pullPromise;
-    assert.equal(pulled.ok, true);
-    assert.ok(pulled.command && pulled.command.text === "hello desktop");
-
+    assert.equal(checkResp.relayConnected, false);
     const ackRes = await fetch(`${baseUrl}/v1/admin/desktop-relay/ack`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ commandId: pulled.command.commandId, ok: true })
+      body: JSON.stringify({ commandId: "noop", ok: true })
     });
     assert.equal(ackRes.status, 200);
-    await dispatchTask;
 
     // Verify unbounded event replay (> 1100 events never silently truncated at 1000!)
     const longConv = (await rpc("CreateConversation", {
@@ -295,17 +282,16 @@ describe("Agy-Go Bridge Daemon E2E", () => {
     assert.ok(wsBuf.includes("event: workspace_snapshot"));
     assert.ok(wsBuf.includes(longConv.id));
 
-    // Verify HandoffConversation creates a synced follow-up conversation carrying context
+    // Verify HandoffConversation continues IN-PLACE on the exact same conversation (no split, no `↳ ` prefix)
     const handoff = await rpc("HandoffConversation", {
       sourceConversationId: created.id,
       pendingPrompt: "请继续执行剩余检查"
     });
     const handedConv = handoff.conversation as { id: string; title: string };
-    assert.ok(handedConv.id && handedConv.id !== created.id);
-    assert.ok(handedConv.title.includes("↳"));
+    assert.equal(handedConv.id, created.id);
+    assert.ok(!handedConv.title.includes("↳"));
 
-    // Verify end-to-end CancelRun: settles running tools, writes pending-cancels.json,
-    // suppresses bounced PreToolUse, and real agy-sync-hook.mjs enforces PreToolUse deny + PostInvocation terminate + Stop cleanup
+    // Verify end-to-end CancelRun settles running tools immediately and returns conversation to IDLE
     const cancelConv = (await rpc("CreateConversation", {
       projectId: projects[0].id,
       title: "Cancel Enforcement E2E"
@@ -333,7 +319,6 @@ describe("Agy-Go Bridge Daemon E2E", () => {
     const cancelResp = await rpc("CancelRun", { conversationId: cancelConv.id });
     assert.equal(cancelResp.cancelled, true);
 
-    // 1) Running tool must be settled immediately to rejected, and state must be IDLE
     const afterCancelEvents = server.store.getEventsAfter(cancelConv.id, 0, 0);
     const settledTool = [...afterCancelEvents].reverse().find(
       (e) => e.payload.type === "toolCall" && e.payload.toolCall.callId === "step_tool_11"
@@ -341,76 +326,6 @@ describe("Agy-Go Bridge Daemon E2E", () => {
     assert.ok(settledTool && settledTool.payload.type === "toolCall");
     assert.equal(settledTool.payload.toolCall.status, "rejected");
     assert.equal(server.store.getConversation(cancelConv.id)?.runState, "RUN_STATE_IDLE");
-
-    // 2) Real agy-sync-hook.mjs must enforce cancel at PreToolUse, PostInvocation, PreInvocation(inv>0), and clean up on Stop
-    const { execFileSync } = await import("node:child_process");
-    const hookScript = path.resolve(process.cwd(), "../antigravity-plugin/bin/agy-sync-hook.mjs");
-    const runHook = (payload: Record<string, unknown>) => {
-      const out = execFileSync(process.execPath, [hookScript], {
-        input: JSON.stringify(payload),
-        env: { ...process.env, AGY_BRIDGE_DATA_DIR: tmpDir },
-        encoding: "utf8"
-      });
-      return JSON.parse(out.trim() || "{}") as Record<string, unknown>;
-    };
-
-    const preToolOut = runHook({
-      hookEventName: "PreToolUse",
-      conversationId: cancelConv.id,
-      stepIdx: 12,
-      toolCall: { id: "tc_12", name: "run_command", args: { CommandLine: "echo should_not_run" } }
-    });
-    assert.equal(preToolOut.decision, "deny");
-
-    const postInvOut = runHook({
-      hookEventName: "PostInvocation",
-      conversationId: cancelConv.id,
-      invocationNum: 1
-    });
-    assert.equal(postInvOut.terminationBehavior, "terminate");
-
-    const preInvOut = runHook({
-      hookEventName: "PreInvocation",
-      conversationId: cancelConv.id,
-      invocationNum: 2
-    });
-    assert.equal(preInvOut.terminationBehavior, "terminate");
-
-    const stopOut = runHook({
-      hookEventName: "Stop",
-      conversationId: cancelConv.id,
-      terminationReason: "TERMINAL_CUSTOM_HOOK",
-      fullyIdle: true
-    });
-    assert.equal(stopOut.decision, undefined);
-
-    // After Stop cleans up cancel token, subsequent PreToolUse is allowed again
-    const afterStopPreTool = runHook({
-      hookEventName: "PreToolUse",
-      conversationId: cancelConv.id,
-      stepIdx: 15,
-      toolCall: { id: "tc_15", name: "read_file", args: { Path: "/tmp/a.txt" } }
-    });
-    assert.equal(afterStopPreTool.decision, undefined);
-
-    // Verify sync-ls-endpoint.sh writes ls-endpoint.json securely without leaking secrets to stdout
-    const lsScript = path.resolve(process.cwd(), "../antigravity-plugin/bin/sync-ls-endpoint.sh");
-    const lsOut = execFileSync("sh", [lsScript], {
-      env: {
-        ...process.env,
-        AGY_BRIDGE_DATA_DIR: tmpDir,
-        ANTIGRAVITY_LS_ADDRESS: "localhost:59999",
-        ANTIGRAVITY_CSRF_TOKEN: "secret-test-csrf-token"
-      },
-      encoding: "utf8"
-    }).trim();
-    assert.equal(lsOut, "ok", "Script stdout must never leak token");
-    const savedLs = JSON.parse(fs.readFileSync(path.join(tmpDir, "ls-endpoint.json"), "utf8")) as {
-      address: string;
-      csrfToken: string;
-    };
-    assert.equal(savedLs.address, "localhost:59999");
-    assert.equal(savedLs.csrfToken, "secret-test-csrf-token");
 
     // 3) Verify step_index exact pairing: a background GENERIC(RUNNING) tool NEVER shifts or poisons subsequent tools
     const tmpAppDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-app-transcript-"));
@@ -609,37 +524,227 @@ describe("Agy-Go Bridge Daemon E2E", () => {
     assert.ok(body.quota.groups[0].buckets.some((b) => b.window === "5h"));
   });
 
-  it("prevents split-brain ACP when Desktop LS is running, auto-hands off seamlessly, and isolates ACP hooks", async () => {
-    // 1) Pure helpers: strip chained `↳ ` prefixes and extract clean user display prompt from handoff envelopes
-    assert.equal(formatCleanHandoffTitle("↳ ↳ 复刻这个页面", "增加 footer"), "↳ 复刻这个页面");
+  it("runs pure CLI single-engine: persistent ACP pool lossless multi-turn continuity, exact model/effort, interactive approval, cli-server sync & scope migration", async () => {
+    // 1) Pure helpers: workspace noise filtering, deterministic project IDs, clean title normalization
+    assert.equal(formatCleanHandoffTitle("↳ ↳ 复刻这个页面", "增加 footer"), "复刻这个页面");
     assert.equal(
       extractDisplayUserPrompt(
-        "[Agy Go 自动续聊上下文 · 接力自「复刻这个页面」(abc)]\n最近对话上下文：\n用户：hello\n\n[用户最新指令]\n增加一个 footer，署名 alcuin\n\n[用户从手机端上传了 1 张图片，可使用 read_file 查看原图：\n- /tmp/a.jpg\n]"
+        "[Agy Go 自动续聊上下文 · 接力自「复刻这个页面」(abc)]\n最近对话上下文：\n用户：hello\n\n[用户最新指令]\n增加一个 footer，署名 alcuin"
       ),
       "增加一个 footer，署名 alcuin"
     );
+    assert.equal(isNoiseWorkspacePath("/Users/alcuin/Library/Application Support/orca/acp-listing-sessions/run-1"), true);
+    assert.equal(isNoiseWorkspacePath("/Users/alcuin/.orca/bots/seo"), true);
+    assert.equal(isNoiseWorkspacePath("/Volumes/DevSSD/Coding/Agy Go"), false);
+    assert.equal(
+      stableProjectIdForPath("/Volumes/DevSSD/Coding/Agy Go"),
+      stableProjectIdForPath("/Volumes/DevSSD/Coding/Agy Go/")
+    );
 
-    // 2) Live non-demo E2E with a mock local Desktop ConversationService + live Hub daemon PID
+    // 2) Write a real Node stdio JSON-RPC mock ACP worker to verify PersistentAcpPool end-to-end
     const http = await import("node:http");
-    const { execFileSync } = await import("node:child_process");
-    const createdRequests: Array<Record<string, unknown>> = [];
-    let createdCounter = 0;
+    const { DatabaseSync } = await import("node:sqlite");
+    const liveTmpData = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cli-engine-data-"));
+    const liveTmpAppData = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cli-engine-app-"));
+    const mockWsA = fs.mkdtempSync(path.join(os.tmpdir(), "agy-ws-a-"));
+    const mockWsB = fs.mkdtempSync(path.join(os.tmpdir(), "agy-ws-b-"));
+    const mockAcpPath = path.join(liveTmpData, "mock-acp.mjs");
+    const acpAuditLog = path.join(liveTmpData, "acp-audit.jsonl");
 
-    const mockLs = http.createServer(async (req, res) => {
+    fs.writeFileSync(
+      mockAcpPath,
+      `
+import fs from "node:fs";
+import crypto from "node:crypto";
+
+const auditPath = process.env.MOCK_ACP_AUDIT;
+const sessions = new Map(); // sid -> { cwd, modelId, modeId, history: string[], closed: boolean }
+const log = (entry) => fs.appendFileSync(auditPath, JSON.stringify(entry) + "\\n");
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+
+let nextReqId = 10000;
+const pendingClientReqs = new Map();
+let buf = "";
+
+process.stdin.on("data", (chunk) => {
+  buf += chunk.toString("utf8");
+  const lines = buf.split("\\n");
+  buf = lines.pop() || "";
+  for (const line of lines) {
+    if (!line.trim().startsWith("{")) continue;
+    const msg = JSON.parse(line);
+    if (msg.id !== undefined && !msg.method && pendingClientReqs.has(msg.id)) {
+      const resolve = pendingClientReqs.get(msg.id);
+      pendingClientReqs.delete(msg.id);
+      resolve(msg.result || {});
+      continue;
+    }
+    handleMessage(msg).catch((err) => {
+      if (msg.id !== undefined) {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: String(err) } });
+      }
+    });
+  }
+});
+
+async function handleMessage(msg) {
+  const p = msg.params || {};
+  if (msg.method === "initialize") {
+    log({ method: "initialize", pid: process.pid });
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    const sid = crypto.randomUUID();
+    sessions.set(sid, { cwd: p.cwd, modelId: "gemini-4-neon-high", modeId: "default", history: [], closed: false });
+    log({ method: "session/new", sessionId: sid, cwd: p.cwd });
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: sid,
+        models: {
+          currentModelId: "gemini-4-neon-high",
+          availableModels: [
+            { modelId: "gemini-4-neon-xhigh" },
+            { modelId: "gemini-4-neon-high" },
+            { modelId: "claude-opus-5-5-high" },
+            { modelId: "gemini-4-hydrogen-low" }
+          ]
+        }
+      }
+    });
+    return;
+  }
+  if (msg.method === "session/resume" || msg.method === "session/load") {
+    const sess = sessions.get(p.sessionId);
+    if (!sess) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32001, message: "unknown session" } });
+      return;
+    }
+    sess.closed = false;
+    log({ method: msg.method, sessionId: p.sessionId, historyLen: sess.history.length });
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: p.sessionId,
+        models: {
+          currentModelId: sess.modelId,
+          availableModels: [
+            { modelId: "gemini-4-neon-xhigh" },
+            { modelId: "gemini-4-neon-high" },
+            { modelId: "claude-opus-5-5-high" },
+            { modelId: "gemini-4-hydrogen-low" }
+          ]
+        }
+      }
+    });
+    return;
+  }
+  if (msg.method === "session/set_model") {
+    const sess = sessions.get(p.sessionId);
+    if (sess) sess.modelId = p.modelId;
+    log({ method: "session/set_model", sessionId: p.sessionId, modelId: p.modelId });
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === "session/set_mode") {
+    const sess = sessions.get(p.sessionId);
+    if (sess) sess.modeId = p.modeId;
+    log({ method: "session/set_mode", sessionId: p.sessionId, modeId: p.modeId });
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === "session/close") {
+    const sess = sessions.get(p.sessionId);
+    if (sess) sess.closed = true;
+    log({ method: "session/close", sessionId: p.sessionId });
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const sid = p.sessionId;
+    const sess = sessions.get(sid);
+    const blocks = Array.isArray(p.prompt) ? p.prompt : [];
+    const text = blocks.filter((b) => b.type === "text").map((b) => b.text).join("\\n");
+    const imageCount = blocks.filter((b) => b.type === "image").length;
+    sess.history.push(text);
+    log({ method: "session/prompt", sessionId: sid, modelId: sess.modelId, turnCount: sess.history.length, imageCount });
+
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { text: "思考中..." } } }
+    });
+
+    let approved = "none";
+    if (text.includes("REQUIRE_APPROVAL")) {
+      const reqId = nextReqId++;
+      const outcomePromise = new Promise((res) => pendingClientReqs.set(reqId, res));
+      send({
+        jsonrpc: "2.0",
+        id: reqId,
+        method: "session/request_permission",
+        params: {
+          sessionId: sid,
+          toolCall: { name: "run_command", title: "运行部署测试", rawInput: { CommandLine: "npm test" } },
+          options: [
+            { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+            { optionId: "reject_once", kind: "reject_once", name: "Reject" }
+          ]
+        }
+      });
+      const resp = await outcomePromise;
+      approved = resp?.outcome?.optionId || "unknown";
+    }
+
+    const reply = \`MODEL=\${sess.modelId}|TURNS=\${sess.history.length}|IMAGES=\${imageCount}|APPROVAL=\${approved}|HISTORY=\${sess.history.join(" -> ")}\`;
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { text: reply } } }
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+}
+`
+    );
+
+    // 3) Mock local `agy server` (`cli-server.json`) for quota + metadata sync + deletion
+    const cliServerUpdates: Array<Record<string, unknown>> = [];
+    const cliServerDeletes: string[] = [];
+    const mockCliServer = http.createServer(async (req, res) => {
       const chunks: Buffer[] = [];
       for await (const c of req) chunks.push(Buffer.from(c));
       const payload = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as Record<string, unknown>;
-      if (req.url === "/product.v1.ConversationService/CreateConversation") {
-        createdCounter++;
-        createdRequests.push(payload);
+      if (req.url === "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary") {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify({
-            conversation: {
-              id: `desk-synced-conv-${createdCounter}`,
-              metadata: { projectId: String(payload.projectId || "proj-desktop-1") },
-              annotations: { title: String(payload.title || "续聊") },
-              state: { runState: "RUN_STATE_RUNNING" }
+            response: {
+              groups: [
+                {
+                  displayName: "Gemini Models",
+                  buckets: [
+                    { bucketId: "gemini-weekly", displayName: "Weekly", window: "weekly", remainingFraction: 0.72 },
+                    { bucketId: "gemini-5h", displayName: "5h", window: "5h", remainingFraction: 0.91 }
+                  ]
+                }
+              ]
+            }
+          })
+        );
+        return;
+      }
+      if (req.url === "/exa.language_server_pb.LanguageServerService/GetUserStatus") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            userStatus: {
+              name: "Alcuin CLI",
+              email: "alcuin.cli@example.com",
+              planStatus: { planInfo: { planName: "Pro" } }
             }
           })
         );
@@ -650,176 +755,439 @@ describe("Agy-Go Bridge Daemon E2E", () => {
         res.end(JSON.stringify({ conversations: [] }));
         return;
       }
+      if (req.url === "/product.v1.ConversationService/UpdateConversation") {
+        cliServerUpdates.push(payload);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ id: payload.conversationId }));
+        return;
+      }
+      if (req.url === "/product.v1.ConversationService/DeleteConversation") {
+        cliServerDeletes.push(String(payload.conversationId || ""));
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({}));
+        return;
+      }
       res.writeHead(404);
       res.end("{}");
     });
+    await new Promise<void>((resolve) => mockCliServer.listen(0, "127.0.0.1", () => resolve()));
+    const cliPort = (mockCliServer.address() as { port: number }).port;
 
-    await new Promise<void>((resolve) => mockLs.listen(0, "127.0.0.1", () => resolve()));
-    const lsPort = (mockLs.address() as { port: number }).port;
-
-    const liveTmpData = fs.mkdtempSync(path.join(os.tmpdir(), "agy-live-sync-data-"));
-    const liveTmpAppData = fs.mkdtempSync(path.join(os.tmpdir(), "agy-live-sync-app-"));
     fs.mkdirSync(path.join(liveTmpAppData, "daemon"), { recursive: true });
-    // Simulate a running Desktop Hub Language Server (current PID is alive!)
     fs.writeFileSync(
-      path.join(liveTmpAppData, "daemon", `hub_${lsPort}.json`),
-      JSON.stringify({ pid: process.pid, httpPort: lsPort, subclientType: "hub" })
+      path.join(liveTmpAppData, "daemon", "cli-server.json"),
+      JSON.stringify({ pid: process.pid, port: cliPort, csrfToken: "cli-csrf-123" })
     );
-    // Simulate an ls-endpoint.json older than 12 hours (must STILL be trusted on 24/7 desktops!)
-    fs.writeFileSync(
-      path.join(liveTmpData, "ls-endpoint.json"),
-      JSON.stringify({
-        address: `127.0.0.1:${lsPort}`,
-        csrfToken: "mock-csrf-token",
-        updatedAtMs: Date.now() - 48 * 3600 * 1000
-      })
-    );
+
+    // Seed an antigravity-cli `conversation_summaries.db` with 1 real CLI session + 1 orca noise row + 1 foreign desktop row
+    fs.mkdirSync(path.join(liveTmpAppData, "conversations"), { recursive: true });
+    const seededCliConvId = "11111111-2222-4333-8444-555555555555";
+    fs.writeFileSync(path.join(liveTmpAppData, "conversations", `${seededCliConvId}.db`), "");
+    fs.writeFileSync(path.join(liveTmpAppData, "conversations", "noise-conv.db"), "");
+    fs.writeFileSync(path.join(liveTmpAppData, "conversations", "desktop-foreign.db"), "");
+
+    const cliSummariesDb = new DatabaseSync(path.join(liveTmpAppData, "conversation_summaries.db"));
+    cliSummariesDb.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id text PRIMARY KEY,
+        title text NOT NULL DEFAULT '',
+        preview text NOT NULL DEFAULT '',
+        step_count integer NOT NULL DEFAULT 0,
+        last_modified_time text NOT NULL,
+        workspace_uris text NOT NULL,
+        status text NOT NULL DEFAULT '',
+        source text NOT NULL DEFAULT '',
+        project_id text NOT NULL DEFAULT '',
+        parent_conversation_id text NOT NULL DEFAULT '',
+        app_data_dir text NOT NULL DEFAULT '',
+        group_id text NOT NULL DEFAULT ''
+      );
+    `);
+    const appDataName = path.basename(liveTmpAppData);
+    cliSummariesDb
+      .prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(seededCliConvId, "CLI 原生会话", "hello cli", 4, new Date().toISOString(), JSON.stringify([`file://${encodeURI(mockWsA)}`]), "CASCADE_RUN_STATUS_IDLE", "", "default-cli-project", "", appDataName, "");
+    cliSummariesDb
+      .prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run("noise-conv", "Orca Noise", "skip me", 2, new Date().toISOString(), JSON.stringify(["file:///Users/alcuin/Library/Application%20Support/orca/acp-listing-sessions/run-abc"]), "CASCADE_RUN_STATUS_IDLE", "", "default-cli-project", "", appDataName, "");
+    cliSummariesDb
+      .prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run("desktop-foreign", "Old Desktop Session", "skip me", 2, new Date().toISOString(), JSON.stringify([`file://${encodeURI(mockWsA)}`]), "CASCADE_RUN_STATUS_IDLE", "", "proj-desk", "", "antigravity", "");
+    cliSummariesDb.close();
+
+    // Pre-populate legacy Desktop mirror data in Bridge SQLite to prove ensureEngineScope purges stale desktop rows
+    // while preserving user's host_settings!
+    const { EventStore } = await import("../src/event-store.ts");
+    const preStore = new EventStore(liveTmpData);
+    preStore.saveHostSettings({ ...preStore.getHostSettings(), defaultModel: "Claude Opus 5.5", defaultEffort: "high" });
+    preStore.upsertProject({ id: "legacy-desktop-proj", name: "Old Desktop", rootPath: "/tmp/old", gitBranch: "main", dirtyFileCount: 0, lastActiveMs: Date.now() });
+    preStore.upsertConversation({
+      id: "legacy-desktop-conv",
+      projectId: "legacy-desktop-proj",
+      title: "Should Be Purged",
+      summary: "",
+      runState: "RUN_STATE_IDLE",
+      model: "Gemini 4 Neon",
+      effort: "high",
+      pinned: false,
+      starred: false,
+      archived: false,
+      tags: [],
+      groupId: "",
+      latestSequence: 0,
+      createdAtMs: Date.now(),
+      updatedAtMs: Date.now(),
+      source: "desktop_mirror"
+    });
+    preStore.close();
 
     const liveServer = new AgyBridgeServer({
       port: 0,
       dataDir: liveTmpData,
       appDataDir: liveTmpAppData,
-      workspaces: [path.resolve(process.cwd(), "..")],
-      demoMode: false
+      workspaces: [mockWsA, mockWsB],
+      demoMode: false,
+      autoStartCliServer: false,
+      acpSpawnConfig: () => ({
+        command: process.execPath,
+        args: [mockAcpPath],
+        cwd: mockWsA,
+        env: { MOCK_ACP_AUDIT: acpAuditLog }
+      })
     });
 
     try {
-      // Seed an existing historical Desktop conversation that is NOT currently open/locked and has NO active relay
-      const histId = "144afc42-3266-4ad9-a2ca-41218850432f";
-      liveServer.store.upsertConversation({
-        id: histId,
-        projectId: "proj-desktop-1",
-        title: "复刻这个页面，一个 html 文件",
-        summary: "复刻 dwell.html",
-        runState: "RUN_STATE_IDLE",
-        model: "Gemini Helium",
+      // Legacy desktop conversation purged; user settings preserved!
+      assert.equal(liveServer.store.getConversation("legacy-desktop-conv"), null);
+      assert.equal(liveServer.store.getHostSettings().defaultModel, "Claude Opus 5.5");
+
+      // Sync CLI DB: real CLI session loaded, noise & foreign desktop entries excluded
+      await liveServer.adapter.syncCliState();
+      assert.ok(liveServer.store.getConversation(seededCliConvId), "Real CLI DB session must sync");
+      assert.equal(liveServer.store.getConversation("noise-conv"), null, "Orca temp session must be filtered out");
+      assert.equal(liveServer.store.getConversation("desktop-foreign"), null, "Foreign antigravity desktop entry must be filtered out");
+
+      // Quota fetched straight from `cli-server.json`
+      const quota = await liveServer.adapter.getAccountQuota(true);
+      assert.ok(quota);
+      assert.equal(quota.source, "agy_cli");
+      assert.equal(quota.planName, "Pro");
+      assert.equal(quota.groups[0].buckets[0].remainingFraction, 0.72);
+
+      // Helper to wait for conversation to become IDLE with at least `minTextCount` assistant chunks
+      const waitForIdle = async (convId: string, predicate: (evts: ReturnType<typeof liveServer.store.getEventsAfter>) => boolean) => {
+        for (let i = 0; i < 80; i++) {
+          const c = liveServer.store.getConversation(convId);
+          const evts = liveServer.store.getEventsAfter(convId, 0, 0);
+          if (c?.runState === "RUN_STATE_IDLE" && predicate(evts)) return evts;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        throw new Error(`Timed out waiting for ${convId} to settle`);
+      };
+
+      const projA = liveServer.store.getProjectByRootPath(path.resolve(mockWsA))!;
+      const projB = liveServer.store.getProjectByRootPath(path.resolve(mockWsB))!;
+      assert.ok(projA && projB);
+
+      // Turn 1: Create native CLI conversation with initialPrompt -> real UUID minted directly, NO redirect!
+      const conv1 = await liveServer.adapter.createConversation({
+        projectId: projA.id,
+        title: "新对话",
+        model: "Gemini 4 Neon",
+        effort: "xhigh",
+        initialPrompt: "记住暗号 PINEAPPLE-88"
+      });
+      assert.match(conv1.id, /^[0-9a-f-]{36}$/i, "Must mint real CLI UUID directly");
+      const evts1 = await waitForIdle(conv1.id, (evts) =>
+        evts.some((e) => e.payload.type === "textDelta" && e.payload.delta.includes("PINEAPPLE-88"))
+      );
+      assert.ok(
+        evts1.some((e) => e.payload.type === "textDelta" && e.payload.delta.includes("MODEL=gemini-4-neon-xhigh")),
+        "Exact model + xhigh effort must be forwarded via session/set_model"
+      );
+
+      // Turn 2: Multi-turn follow-up on the EXACT SAME UUID with model switch + native image block + interactive approval!
+      const tinyPngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+      const send2 = await liveServer.adapter.sendPrompt({
+        conversationId: conv1.id,
+        clientMsgId: "cli_turn_2",
+        text: "REQUIRE_APPROVAL 我刚才说的暗号是什么？",
+        model: "Claude Opus 5.5",
         effort: "high",
-        pinned: false,
-        starred: false,
-        archived: false,
-        tags: [],
-        groupId: "",
-        latestSequence: 0,
-        createdAtMs: Date.now() - 3600_000,
-        updatedAtMs: Date.now() - 3600_000,
-        source: "desktop_mirror"
+        attachments: [{ id: "img1", fileName: "shot.png", mimeType: "image/png", dataBase64: tinyPngBase64 }]
       });
-      liveServer.store.appendEvent(histId, "t1", {
-        type: "userMessage",
-        clientMsgId: "u1",
-        text: "复刻这个页面，一个 html 文件",
-        references: []
+      assert.equal(send2.accepted, true);
+      assert.equal(send2.redirectedConversationId, undefined, "Never redirects to a new conversation");
+
+      // Wait for approvalRequest event and approve it from mobile!
+      let approvalId = "";
+      for (let i = 0; i < 60; i++) {
+        const evts = liveServer.store.getEventsAfter(conv1.id, 0, 0);
+        const apr = evts.find((e) => e.payload.type === "approvalRequest");
+        if (apr && apr.payload.type === "approvalRequest") {
+          approvalId = apr.payload.approval.approvalId;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.ok(approvalId, "Interactive approvalRequest must fire for run_command");
+      assert.equal(
+        liveServer.adapter.submitApproval({
+          conversationId: conv1.id,
+          approvalId,
+          decision: "APPROVAL_DECISION_APPROVE_ONCE"
+        }),
+        true
+      );
+
+      const evts2 = await waitForIdle(conv1.id, (evts) =>
+        evts.some((e) => e.payload.type === "textDelta" && e.payload.delta.includes("TURNS=2"))
+      );
+      const turn2Reply = evts2
+        .filter((e) => e.payload.type === "textDelta" && e.payload.delta.includes("TURNS=2"))
+        .map((e) => (e.payload.type === "textDelta" ? e.payload.delta : ""))
+        .join("");
+      assert.ok(turn2Reply.includes("MODEL=claude-opus-5-5-high"), "Model switch to Claude Opus 5.5 (High) must take effect");
+      assert.ok(turn2Reply.includes("IMAGES=1"), "Native multimodal image block must be passed via ACP");
+      assert.ok(turn2Reply.includes("APPROVAL=allow_once"), "Mobile approval decision must flow back to ACP");
+      assert.ok(turn2Reply.includes("记住暗号 PINEAPPLE-88"), "Turn 2 must retain 100% lossless Turn 1 history on same UUID");
+
+      // Turn 3 + Concurrent Project B session share the SAME warm singleton ACP worker!
+      const convB = await liveServer.adapter.createConversation({
+        projectId: projB.id,
+        title: "并行项目 B",
+        model: "Gemini 4 Hydrogen",
+        effort: "low"
       });
-      liveServer.store.appendEvent(histId, "t1", {
-        type: "textDelta",
-        delta: "已完成 ",
-        completed: false
-      });
-      liveServer.store.appendEvent(histId, "t1", {
-        type: "textDelta",
-        delta: "dwell.html 的完整复刻。",
-        completed: true
-      });
+      const [rA, rB] = await Promise.all([
+        liveServer.adapter.sendPrompt({ conversationId: conv1.id, clientMsgId: "cli_turn_3", text: "第三轮追问" }),
+        liveServer.adapter.sendPrompt({ conversationId: convB.id, clientMsgId: "cli_b_1", text: "项目B独立任务" })
+      ]);
+      assert.equal(rA.accepted, true);
+      assert.equal(rB.accepted, true);
 
-      assert.equal(liveServer.adapter.isDesktopAntigravityRunning(true), true);
-      assert.equal(liveServer.adapter.hasActiveDesktopRelay(histId), false);
-      assert.equal(liveServer.adapter.isLockedByDesktopLS(histId), false);
+      const [evts3, evtsB] = await Promise.all([
+        waitForIdle(conv1.id, (evts) => evts.some((e) => e.payload.type === "textDelta" && e.payload.delta.includes("TURNS=3"))),
+        waitForIdle(convB.id, (evts) => evts.some((e) => e.payload.type === "textDelta" && e.payload.delta.includes("项目B独立任务")))
+      ]);
+      assert.ok(evts3.some((e) => e.payload.type === "textDelta" && e.payload.delta.includes("记住暗号 PINEAPPLE-88 -> REQUIRE_APPROVAL")));
+      assert.ok(evtsB.some((e) => e.payload.type === "textDelta" && e.payload.delta.includes("TURNS=1")));
 
-      const histEventCountBefore = liveServer.store.getEventCount(histId);
+      // Verify persistent single ACP worker reused across all turns (only 1 `initialize`) and sessions closed after each turn
+      const auditLines = fs
+        .readFileSync(acpAuditLog, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      assert.equal(auditLines.filter((a) => a.method === "initialize").length, 1, "Persistent ACP worker must initialize only once");
+      assert.ok(auditLines.filter((a) => a.method === "session/close").length >= 4, "Each completed turn must close session handle for terminal/hub zero-lock handoff");
 
-      // Sending a follow-up prompt from Mobile MUST auto-handoff to Desktop ConversationService (NEVER split-brain ACP!)
-      const sendRes = await liveServer.adapter.sendPrompt({
-        conversationId: histId,
-        clientMsgId: "mobile_followup_001",
-        text: "增加一个 footer，署名 alcuin",
-        model: "Gemini Helium",
-        effort: "high"
-      });
+      // External terminal turn mirrored via `transcript.jsonl` into the SAME conversation
+      const logsDir = path.join(liveTmpAppData, "brain", conv1.id, ".system_generated", "logs");
+      fs.mkdirSync(logsDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(logsDir, "transcript.jsonl"),
+        [
+          JSON.stringify({
+            step_index: 10,
+            type: "USER_INPUT",
+            status: "DONE",
+            created_at: new Date().toISOString(),
+            content: "<USER_REQUEST>\n在 Mac 终端通过 agy -r 发送的续聊\n</USER_REQUEST>"
+          }),
+          JSON.stringify({
+            step_index: 11,
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            created_at: new Date().toISOString(),
+            content: "已收到终端续聊并实时同步至 iPhone。"
+          })
+        ].join("\n") + "\n"
+      );
+      liveServer.adapter.syncTranscriptForConversation(conv1.id);
+      const mirrored = liveServer.store.getEventsAfter(conv1.id, 0, 0);
+      assert.ok(mirrored.some((e) => e.payload.type === "userMessage" && e.payload.text.includes("Mac 终端")));
+      assert.ok(mirrored.some((e) => e.payload.type === "textDelta" && e.payload.delta.includes("实时同步至 iPhone")));
 
-      assert.equal(sendRes.accepted, true);
-      assert.equal(sendRes.autoHandedOff, true);
-      assert.equal(sendRes.redirectedConversationId, "desk-synced-conv-1");
-      assert.equal(createdRequests.length, 1);
-      assert.equal(createdRequests[0].projectId, "proj-desktop-1");
-      assert.equal(createdRequests[0].title, "↳ 复刻这个页面，一个 html 文件");
-      const sentPromptText = String(((createdRequests[0].prompt as Array<{ text: string }>)[0] || {}).text || "");
-      assert.ok(sentPromptText.includes("已完成 dwell.html 的完整复刻。"), "Coalesced full assistant turn must carry over");
-      assert.ok(sentPromptText.includes("[用户最新指令]\n增加一个 footer，署名 alcuin"));
+      // Metadata update & delete sync cleanly to `cli-server`
+      await liveServer.adapter.syncAnnotationsToCliServer(conv1.id, { title: "新标题", pinned: true });
+      assert.equal(cliServerUpdates.length, 1);
+      assert.equal(cliServerUpdates[0].conversationId, conv1.id);
 
-      // Original historical conversation must NOT be polluted with orphan messages or error notices
-      assert.equal(liveServer.store.getEventCount(histId), histEventCountBefore);
+      // Verify Desktop Workbench loopback APIs (snapshot + long-poll events wakeup + export-payload + MCP server tools)
+      const { port: livePort } = await liveServer.start();
+      const liveBase = `http://127.0.0.1:${livePort}`;
 
-      // New desktop-synced conversation stores only the user's clean text (not raw handoff envelope)
-      const newEvts = liveServer.store.getEventsAfter("desk-synced-conv-1", 0, 0);
-      const userBubble = newEvts.find((e) => e.payload.type === "userMessage");
-      assert.ok(userBubble && userBubble.payload.type === "userMessage");
-      assert.equal(userBubble.payload.text, "增加一个 footer，署名 alcuin");
+      const snapResp = await (await fetch(`${liveBase}/v1/admin/workbench/snapshot`)).json() as {
+        ok: boolean;
+        projects: Array<{ id: string }>;
+        conversations: Array<{ id: string }>;
+        initialConversationId?: string;
+        initialEvents?: Array<{ sequence: number }>;
+      };
+      assert.equal(snapResp.ok, true);
+      assert.ok(snapResp.projects.length >= 2);
+      assert.ok(snapResp.conversations.some((c) => c.id === conv1.id));
 
-      // Idempotent retry on original conversationId must still return redirectedConversationId!
-      const retryRes = await liveServer.adapter.sendPrompt({
-        conversationId: histId,
-        clientMsgId: "mobile_followup_001",
-        text: "增加一个 footer，署名 alcuin"
-      });
-      assert.equal(retryRes.redirectedConversationId, "desk-synced-conv-1");
-
-      // Chained follow-up after the first handed-off turn finishes (IDLE) must keep a single `↳ ` prefix (no `↳ ↳ `)
-      liveServer.store.updateConversationFields("desk-synced-conv-1", { runState: "RUN_STATE_IDLE" });
-      const chainRes = await liveServer.adapter.sendPrompt({
-        conversationId: "desk-synced-conv-1",
-        clientMsgId: "mobile_followup_002",
-        text: "把字体调大 2px"
-      });
-      assert.equal(chainRes.redirectedConversationId, "desk-synced-conv-2");
-      assert.equal(createdRequests[1].title, "↳ 复刻这个页面，一个 html 文件");
-
-      // If Desktop is alive and LS creds are missing + no relay exists, NEVER fall back to split-brain ACP!
-      fs.rmSync(path.join(liveTmpData, "ls-endpoint.json"), { force: true });
-      const prevAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
-      const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
-      delete process.env.ANTIGRAVITY_LS_ADDRESS;
-      delete process.env.ANTIGRAVITY_CSRF_TOKEN;
-      try {
-        const guardedRes = await liveServer.adapter.sendPrompt({
-          conversationId: histId,
-          clientMsgId: "mobile_followup_003",
-          text: "再检查一遍"
+      // Long-poll `/v1/admin/workbench/events` wakes up immediately when a new event arrives
+      const curEvts = liveServer.store.getEventsAfter(conv1.id, 0, 0);
+      const lastSeq = curEvts[curEvts.length - 1]?.sequence || 0;
+      const pollPromise = fetch(`${liveBase}/v1/admin/workbench/events`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ conversationId: conv1.id, afterSequence: lastSeq, waitMs: 3000 })
+      }).then((r) => r.json() as Promise<{ ok: boolean; events: Array<{ payload: { type: string; delta?: string } }> }>);
+      setTimeout(() => {
+        liveServer.store.appendEvent(conv1.id, "turn_live_push", {
+          type: "textDelta",
+          delta: "DESKTOP_LIVE_STREAM_OK",
+          completed: true
         });
-        assert.equal(guardedRes.accepted, true);
-        assert.equal(guardedRes.redirectedConversationId, undefined);
-        const guardedEvts = liveServer.store.getEventsAfter(histId, 0, 0);
+      }, 60);
+      const pollRes = await pollPromise;
+      assert.equal(pollRes.ok, true);
+      assert.ok(
+        pollRes.events.some((e) => e.payload.type === "textDelta" && e.payload.delta === "DESKTOP_LIVE_STREAM_OK"),
+        "Workbench event long-poll must wake up on streaming events"
+      );
+
+      // Export payload contains lossless transcript context and terminal resume command
+      const exportRes = await (await fetch(`${liveBase}/v1/admin/workbench/export-payload`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ conversationId: conv1.id })
+      })).json() as { ok: boolean; terminalCommand: string; exportPrompt: string };
+      assert.equal(exportRes.ok, true);
+      assert.equal(exportRes.terminalCommand, `agy --server -r ${conv1.id}`);
+      assert.ok(exportRes.exportPrompt.includes("记住暗号 PINEAPPLE-88"));
+
+      // Verify Desktop Workbench project creation, existing folder registration, directory browsing, @ context & / commands
+      const wbRpc = async <T = Record<string, unknown>>(method: string, params: Record<string, unknown> = {}) => {
+        const res = await fetch(`${liveBase}/v1/admin/workbench/rpc`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ method, params })
+        });
+        assert.equal(res.status, 200, `Workbench RPC ${method} should succeed`);
+        const json = (await res.json()) as { ok: boolean; result?: T; error?: string };
+        assert.equal(json.ok, true, `Workbench RPC ${method} returned error: ${json.error}`);
+        return json.result as T;
+      };
+
+      const tempProjectsRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-wb-proj-root-"));
+      const existingDir = path.join(tempProjectsRoot, "existing-project");
+      fs.mkdirSync(path.join(existingDir, "src", "components"), { recursive: true });
+      fs.writeFileSync(path.join(existingDir, "src", "components", "Button.tsx"), "export const Button = () => null;\n");
+      fs.writeFileSync(path.join(existingDir, "AGENTS.md"), "# Project Rules\nAlways test.\n");
+
+      try {
+        const browseRes = await wbRpc<{
+          currentPath: string;
+          directories: Array<{ name: string; path: string }>;
+        }>("BrowseHostDirectories", { path: tempProjectsRoot });
+        assert.equal(fs.realpathSync(browseRes.currentPath), fs.realpathSync(tempProjectsRoot));
+        assert.ok(browseRes.directories.some((d) => d.name === "existing-project"));
+
+        const regRes = await wbRpc<{ project: { id: string; name: string; rootPath: string } }>("RegisterProject", {
+          rootPath: existingDir
+        });
+        assert.equal(regRes.project.name, "existing-project");
+
+        const createdRes = await wbRpc<{ project: { id: string; name: string; rootPath: string } }>("CreateProject", {
+          parentDir: tempProjectsRoot,
+          name: "brand-new-app",
+          initGit: true
+        });
+        assert.equal(createdRes.project.name, "brand-new-app");
+        assert.ok(fs.existsSync(path.join(createdRes.project.rootPath, ".git")), "CreateProject with initGit should initialize .git");
+
+        // @ context search returns files, folders, and workspace rules
+        const fileSearch = await wbRpc<{ items: Array<{ kind: string; title: string; value: string }> }>(
+          "SearchWorkspaceContext",
+          { projectId: regRes.project.id, query: "Button", category: "file" }
+        );
+        assert.ok(fileSearch.items.some((i) => i.kind === "file" && i.value.includes("Button.tsx")));
+
+        const folderSearch = await wbRpc<{ items: Array<{ kind: string; title: string; value: string }> }>(
+          "SearchWorkspaceContext",
+          { projectId: regRes.project.id, query: "components", category: "folder" }
+        );
+        assert.ok(folderSearch.items.some((i) => i.kind === "folder" && i.value.includes("components")));
+
+        const ruleSearch = await wbRpc<{ items: Array<{ kind: string; title: string; value: string }> }>(
+          "SearchWorkspaceContext",
+          { projectId: regRes.project.id, query: "AGENTS", category: "rule" }
+        );
+        assert.ok(ruleSearch.items.some((i) => i.kind === "rule" && i.title.includes("AGENTS.md")));
+
+        // / slash commands returns built-in workflows
+        const slashRes = await wbRpc<{ slashCommands: Array<{ command: string; category: string }> }>(
+          "ListSlashCommands",
+          { projectId: regRes.project.id }
+        );
+        assert.ok(slashRes.slashCommands.some((s) => s.command === "/plan"));
+
+        // Verify SendPrompt via workbench RPC forwards structured @ references to ACP
+        const refSend = await wbRpc<{ accepted: boolean }>("SendPrompt", {
+          conversationId: conv1.id,
+          clientMsgId: "wb_ref_turn_4",
+          text: "@Button.tsx 请检查组件实现",
+          references: [
+            { kind: "file", value: "src/components/Button.tsx", displayLabel: "@Button.tsx" },
+            { kind: "mcp", value: "mcp:agy-go_relay", displayLabel: "@agy-go_relay" }
+          ]
+        });
+        assert.equal(refSend.accepted, true);
+        const evts4 = await waitForIdle(conv1.id, (evts) =>
+          evts.some((e) => e.payload.type === "textDelta" && e.payload.delta.includes("TURNS=4"))
+        );
         assert.ok(
-          guardedEvts.some((e) => e.payload.type === "syncNotice" && e.payload.kind === "error"),
-          "Must emit syncNotice error instead of silently spawning split-brain ACP"
+          evts4.some(
+            (e) =>
+              e.payload.type === "textDelta" &&
+              e.payload.delta.includes("[file] @Button.tsx (src/components/Button.tsx)") &&
+              e.payload.delta.includes("[mcp] @agy-go_relay (mcp:agy-go_relay)")
+          ),
+          "Structured @ references must be injected into ACP prompt"
         );
       } finally {
-        if (prevAddr !== undefined) process.env.ANTIGRAVITY_LS_ADDRESS = prevAddr;
-        if (prevCsrf !== undefined) process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+        fs.rmSync(tempProjectsRoot, { recursive: true, force: true });
       }
 
-      // 3) Verify agy-sync-hook.mjs completely ignores offline ACP subprocesses (`AGY_GO_ACP_SUBPROCESS=1`)
-      const hookPath = path.resolve(process.cwd(), "..", "antigravity-plugin", "bin", "agy-sync-hook.mjs");
-      const hookOut = execFileSync(process.execPath, [hookPath], {
-        input: JSON.stringify({
-          hookEventName: "PreInvocation",
-          conversationId: histId,
-          invocationNum: 0,
-          lastUserInput: "test acp isolation"
-        }),
-        env: {
-          ...process.env,
-          AGY_GO_ACP_SUBPROCESS: "1",
-          AGY_BRIDGE_DATA_DIR: liveTmpData
-        },
+      // Verify MCP server exposes global + aux_pane entrypoints, Finder picker, and serves built HTML resource
+      const { execFileSync } = await import("node:child_process");
+      const mcpBin = path.resolve(process.cwd(), "..", "antigravity-plugin", "bin", "mcp-server.mjs");
+      const mcpOut = execFileSync(process.execPath, [mcpBin], {
+        input: [
+          JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } }),
+          JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+          JSON.stringify({ jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "ui://agy-go/relay.html" } })
+        ].join("\n") + "\n",
+        env: { ...process.env, AGY_BRIDGE_URL: liveBase },
         encoding: "utf8"
       });
-      assert.equal(hookOut.trim(), "{}");
-      assert.equal(fs.existsSync(path.join(liveTmpData, "hook-events.jsonl")), false);
+      const mcpMsgs = mcpOut.trim().split("\n").map((l) => JSON.parse(l) as { id: number; result?: Record<string, unknown> });
+      const toolsMsg = mcpMsgs.find((m) => m.id === 2);
+      const tools = (toolsMsg?.result?.tools || []) as Array<{ name: string; _meta?: Record<string, unknown> }>;
+      const entryTool = tools.find((t) => t.name === "open_agy_go_relay");
+      assert.ok(entryTool, "MCP server must expose open_agy_go_relay entrypoint");
+      assert.ok(tools.some((t) => t.name === "agy_go_workspace_snapshot"));
+      assert.ok(tools.some((t) => t.name === "agy_go_get_events"));
+      assert.ok(tools.some((t) => t.name === "agy_go_pick_folder"));
+      const resMsg = mcpMsgs.find((m) => m.id === 3);
+      const contents = (resMsg?.result?.contents || []) as Array<{ mimeType: string; text: string }>;
+      assert.equal(contents[0]?.mimeType, "text/html;profile=mcp-app");
+      assert.ok(contents[0]?.text.includes("Agy Go"));
+
+      await liveServer.adapter.deleteInCliServer(convB.id);
+      assert.ok(cliServerDeletes.includes(convB.id));
     } finally {
       await liveServer.stop();
-      await new Promise<void>((resolve) => mockLs.close(() => resolve()));
+      await new Promise<void>((resolve) => mockCliServer.close(() => resolve()));
       fs.rmSync(liveTmpData, { recursive: true, force: true });
       fs.rmSync(liveTmpAppData, { recursive: true, force: true });
+      fs.rmSync(mockWsA, { recursive: true, force: true });
+      fs.rmSync(mockWsB, { recursive: true, force: true });
     }
   });
 });

@@ -79,7 +79,11 @@ PLIST
 
 codesign --force --deep --sign - "${APP_BUNDLE}"
 
-echo "==> 4. Installing LaunchAgents for zero-touch auto-start..."
+echo "==> 4. Ensuring shared Antigravity CLI server & installing LaunchAgents..."
+AGY_BIN="$(command -v agy || echo "${HOME}/.local/bin/agy")"
+if [[ -x "${AGY_BIN}" ]]; then
+  "${AGY_BIN}" server start >/dev/null 2>&1 || true
+fi
 mkdir -p "${LAUNCH_AGENTS_DIR}" "$(dirname "${LOG_FILE}")"
 
 # Clean up any legacy manual node bridge / orphan dns-sd holding our service

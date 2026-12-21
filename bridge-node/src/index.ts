@@ -58,7 +58,7 @@ async function main() {
     }
     console.log(`  SPKI SHA-256 : ${qr.spkiSha256}`);
     console.log(`  Tailscale    : ${qr.tailscaleHostname || "(not detected)"}`);
-    console.log(`  Mode         : ${opts.demo ? "Demo Interactive Stream" : "Real Antigravity ACP + Desktop Mirror"}`);
+    console.log(`  Mode         : ${opts.demo ? "Demo Interactive Stream" : "Antigravity CLI Single-Engine (Persistent ACP + Shared agy server)"}`);
     console.log(`  Workspaces   : ${(opts.workspaces as string[]).join(", ")}`);
     console.log(`  Pairing Code : ${qr.pairingCode || "------"} (5m one-time PIN)`);
     console.log(`  Deep Link    : ${qr.deepLink || ""}`);

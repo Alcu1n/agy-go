@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import type { ArtifactItem, DiffFileSummary, Project } from "./types.ts";
@@ -74,8 +75,15 @@ export interface DesktopConversationSummaryRow {
 }
 
 const IGNORE_DIRS = new Set([
-  ".git", "node_modules", ".build", "DerivedData", ".swiftpm", "dist", "build", "target", ".next", "__pycache__", ".venv"
+  ".git", "node_modules", ".build", "DerivedData", ".swiftpm", "dist", "build", "target", ".next", "__pycache__",
+  ".venv", "venv", "Pods", "vendor", ".cache", ".Trash", "Trash", ".turbo", ".nuxt", ".gradle", "Carthage"
 ]);
+
+const HOME_SKIP_DIRS = new Set([
+  "Library", "Applications", "Movies", "Music", "Pictures", "Downloads", "Desktop", "Public", "Documents", "Sites"
+]);
+
+const NON_WRITABLE_PARENT_ROOTS = new Set(["/", "/Users", "/Volumes", "/System", "/Applications", "/var", "/private"]);
 
 export class WorkspaceEngine {
   private readonly store: EventStore;
@@ -84,14 +92,15 @@ export class WorkspaceEngine {
 
   constructor(store: EventStore, appDataDir?: string, bridgeDataDir?: string) {
     this.store = store;
-    this.appDataDir = appDataDir || process.env.ANTIGRAVITY_APP_DATA_DIR || path.join(os.homedir(), ".gemini", "antigravity");
+    this.appDataDir = appDataDir || process.env.ANTIGRAVITY_APP_DATA_DIR || path.join(os.homedir(), ".gemini", "antigravity-cli");
     this.bridgeDataDir = bridgeDataDir || process.env.AGY_BRIDGE_DATA_DIR || path.join(os.homedir(), ".agy-go-bridge");
   }
 
   public registerWorkspace(rootPath: string, explicitId?: string, explicitName?: string): Project {
     const resolved = rootPath ? path.resolve(rootPath) : "";
-    const name = explicitName || (resolved ? path.basename(resolved) : "自由对话 (Scratchpad)");
-    const id = explicitId || `proj_${Buffer.from(resolved || name).toString("base64url").slice(0, 16)}`;
+    const existing = resolved ? this.store.getProjectByRootPath(resolved) : null;
+    const name = explicitName || existing?.name || (resolved ? path.basename(resolved) : "自由对话 (Scratchpad)");
+    const id = explicitId || existing?.id || stableProjectIdForPath(resolved, name);
     const gitInfo = resolved && fs.existsSync(resolved)
       ? this.inspectGit(resolved)
       : { branch: "scratchpad", dirtyCount: 0 };
@@ -101,95 +110,266 @@ export class WorkspaceEngine {
       rootPath: resolved,
       gitBranch: gitInfo.branch,
       dirtyFileCount: gitInfo.dirtyCount,
-      lastActiveMs: Date.now()
+      lastActiveMs: Math.max(existing?.lastActiveMs || 0, Date.now())
     };
     this.store.upsertProject(project);
+    this.store.notifyWorkspaceChanged();
     return project;
   }
 
   /**
-   * Synchronizes real desktop Antigravity 2.0 project folders and conversation metadata
-   * directly from read-only `~/.gemini/antigravity/conversation_summaries.db`.
+   * Registers an existing local directory as a tracked Agy Go project.
    */
-  public syncDesktopProjectsFromDb(): DesktopConversationSummaryRow[] {
+  public registerExistingProject(rawFolderPath: string, customName?: string): Project {
+    const expanded = expandHomePath(rawFolderPath);
+    if (!expanded) {
+      throw new Error("请提供有效的项目文件夹路径");
+    }
+    const resolved = path.resolve(expanded);
+    if (resolved === "/") {
+      throw new Error("不能将系统根目录 / 作为项目文件夹");
+    }
+    if (!fs.existsSync(resolved)) {
+      throw new Error(`目录不存在：${resolved}`);
+    }
+    const stat = fs.statSync(resolved);
+    if (!stat.isDirectory()) {
+      throw new Error(`目标不是文件夹：${resolved}`);
+    }
+    const cleanName = customName ? customName.trim() : undefined;
+    return this.registerWorkspace(resolved, undefined, cleanName || undefined);
+  }
+
+  /**
+   * Creates a brand-new local project directory under `parentDir`, optionally runs `git init`,
+   * and registers it immediately in the workspace store.
+   */
+  public createNewProject(params: {
+    parentDir: string;
+    name: string;
+    initGit?: boolean;
+  }): Project {
+    const cleanName = String(params.name || "").trim();
+    if (!cleanName) {
+      throw new Error("请输入新项目名称");
+    }
+    if (cleanName === "." || cleanName === ".." || /[\\/\0]/.test(cleanName)) {
+      throw new Error("项目名称不能包含斜杠或路径穿越字符");
+    }
+    const expandedParent = expandHomePath(params.parentDir || "");
+    if (!expandedParent) {
+      throw new Error("请选择有效的父目录路径");
+    }
+    const resolvedParent = path.resolve(expandedParent);
+    if (!fs.existsSync(resolvedParent) || !fs.statSync(resolvedParent).isDirectory()) {
+      throw new Error(`父目录不存在：${resolvedParent}`);
+    }
+    const targetDir = path.resolve(resolvedParent, cleanName);
+    if (!targetDir.startsWith(resolvedParent + path.sep)) {
+      throw new Error("目标路径超出父目录范围");
+    }
+    if (!fs.existsSync(targetDir)) {
+      fs.mkdirSync(targetDir, { recursive: true });
+    } else if (!fs.statSync(targetDir).isDirectory()) {
+      throw new Error(`同名文件已存在：${targetDir}`);
+    }
+    if (params.initGit !== false && !fs.existsSync(path.join(targetDir, ".git"))) {
+      try {
+        execFileSync("git", ["init"], {
+          cwd: targetDir,
+          stdio: ["ignore", "ignore", "ignore"],
+          timeout: 5000
+        });
+      } catch {
+        // Optional git init failure should not block project creation
+      }
+    }
+    return this.registerWorkspace(targetDir, undefined, cleanName);
+  }
+
+  /**
+   * Lists subdirectories inside a host directory so the desktop workbench can browse
+   * existing local folders or pick a parent directory for new project creation.
+   */
+  public browseHostDirectories(rawDir?: string): {
+    currentPath: string;
+    parentPath: string | null;
+    suggestedRoots: string[];
+    directories: Array<{ name: string; path: string; isGitRepo: boolean; alreadyAdded: boolean }>;
+  } {
+    const registeredPaths = new Set(
+      this.store.listProjects().map((p) => (p.rootPath ? path.resolve(p.rootPath) : "")).filter(Boolean)
+    );
+    const parentCounts = new Map<string, number>();
+    for (const rp of registeredPaths) {
+      const parent = path.dirname(rp);
+      if (parent && !NON_WRITABLE_PARENT_ROOTS.has(parent)) {
+        parentCounts.set(parent, (parentCounts.get(parent) || 0) + 1);
+      }
+    }
+    const suggestedRoots = Array.from(parentCounts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([p]) => p)
+      .filter((p) => fs.existsSync(p));
+    const homeDir = os.homedir();
+    if (!suggestedRoots.includes(homeDir)) suggestedRoots.push(homeDir);
+
+    const requested = rawDir ? path.resolve(expandHomePath(rawDir)) : (suggestedRoots[0] || homeDir);
+    const currentPath = fs.existsSync(requested) && fs.statSync(requested).isDirectory() ? requested : homeDir;
+    const parentCandidate = path.dirname(currentPath);
+    const parentPath = parentCandidate && parentCandidate !== currentPath ? parentCandidate : null;
+
+    const directories: Array<{ name: string; path: string; isGitRepo: boolean; alreadyAdded: boolean }> = [];
+    try {
+      const entries = fs.readdirSync(currentPath, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.name.startsWith(".") || IGNORE_DIRS.has(entry.name)) continue;
+        if (!entry.isDirectory()) continue;
+        const abs = path.join(currentPath, entry.name);
+        directories.push({
+          name: entry.name,
+          path: abs,
+          isGitRepo: fs.existsSync(path.join(abs, ".git")),
+          alreadyAdded: registeredPaths.has(path.resolve(abs))
+        });
+      }
+      directories.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
+    } catch {
+      // ignore unreadable directories
+    }
+
+    return {
+      currentPath,
+      parentPath,
+      suggestedRoots: suggestedRoots.slice(0, 6),
+      directories: directories.slice(0, 120)
+    };
+  }
+
+  /**
+   * Synchronizes authoritative Antigravity CLI project folders and conversation summaries
+   * from read-only `~/.gemini/antigravity-cli/conversation_summaries.db`.
+   * Groups sessions cleanly by normalized workspace path, filtering out ephemeral helper paths
+   * and foreign app-data-dir entries.
+   */
+  public syncCliProjectsFromDb(): DesktopConversationSummaryRow[] {
     const dbPath = path.join(this.appDataDir, "conversation_summaries.db");
     if (!fs.existsSync(dbPath)) return [];
 
-    let desktopDb: DatabaseSync | null = null;
+    const expectedAppDataName = path.basename(this.appDataDir);
+    let cliDb: DatabaseSync | null = null;
     try {
-      desktopDb = new DatabaseSync(dbPath, { readOnly: true });
-      const rows = desktopDb.prepare(`
+      cliDb = new DatabaseSync(dbPath, { readOnly: true });
+      const rows = cliDb.prepare(`
         SELECT conversation_id, project_id, workspace_uris, title, preview, status,
-               last_modified_time, parent_conversation_id, group_id
+               last_modified_time, parent_conversation_id, group_id, app_data_dir
         FROM conversation_summaries
         WHERE parent_conversation_id = '' OR parent_conversation_id IS NULL
         ORDER BY last_modified_time DESC
-        LIMIT 120
+        LIMIT 200
       `).all() as Record<string, unknown>[];
 
       const projectNameLookup = new Map<string, string>();
       try {
-        const ftsRows = desktopDb.prepare(`
+        const ftsRows = cliDb.prepare(`
           SELECT DISTINCT project, workspace FROM conversations_fts WHERE project != ''
         `).all() as Record<string, unknown>[];
         for (const r of ftsRows) {
           const ws = String(r.workspace || "");
-          const proj = String(r.project || "");
-          if (ws && proj) projectNameLookup.set(decodeURIComponent(ws), proj);
+          const proj = String(r.project || "").trim();
+          const lowerProj = proj.toLowerCase();
+          if (ws && proj && lowerProj !== "cli project" && lowerProj !== "default-cli-project") {
+            projectNameLookup.set(decodeURIComponent(ws), proj);
+          }
         }
       } catch {
         // FTS optional
       }
 
       const seenProjects = new Map<string, { rootPath: string; name: string; lastActiveMs: number }>();
-      const rootPathToRealProjectId = new Map<string, string>();
+      const rootPathToProjectId = new Map<string, string>();
       const parsedRows: DesktopConversationSummaryRow[] = [];
 
-      // Pass 1: discover real desktop project folders keyed by workspace rootPath
-      for (const r of rows) {
-        const rawProjectId = String(r.project_id || "").trim();
-        if (!rawProjectId || rawProjectId === "default-cli-project" || rawProjectId === "outside-of-project") continue;
-        const workspacePath = extractFirstWorkspacePath(String(r.workspace_uris || ""));
-        if (workspacePath && !rootPathToRealProjectId.has(workspacePath)) {
-          rootPathToRealProjectId.set(workspacePath, rawProjectId);
+      // Seed existing registered projects so workspace rootPaths always resolve to a single canonical projectId
+      for (const existingProj of this.store.listProjects()) {
+        if (existingProj.rootPath) {
+          rootPathToProjectId.set(path.resolve(existingProj.rootPath), existingProj.id);
         }
       }
 
-      // Pass 2: collect conversations, mapping ACP/CLI sessions sharing a known desktop workspace into that project
+      // Pass 1: discover explicit non-default project UUIDs keyed by normalized workspace rootPath
       for (const r of rows) {
+        const rowAppData = String(r.app_data_dir || "").trim();
+        if (rowAppData && rowAppData !== expectedAppDataName) continue;
         const rawProjectId = String(r.project_id || "").trim();
-        const workspacePath = extractFirstWorkspacePath(String(r.workspace_uris || ""));
+        if (!rawProjectId || rawProjectId === "default-cli-project" || rawProjectId === "outside-of-project") continue;
+        const rawWs = extractFirstWorkspacePath(String(r.workspace_uris || ""));
+        if (!rawWs || isNoiseWorkspacePath(rawWs)) continue;
+        const resolvedWs = path.resolve(rawWs);
+        if (!rootPathToProjectId.has(resolvedWs)) {
+          rootPathToProjectId.set(resolvedWs, rawProjectId);
+        }
+      }
+
+      // Pass 2: collect authoritative CLI conversations and group cleanly by normalized workspace path
+      for (const r of rows) {
+        const convId = String(r.conversation_id || "").trim();
+        if (!convId) continue;
+
+        const rowAppData = String(r.app_data_dir || "").trim();
+        if (rowAppData && rowAppData !== expectedAppDataName) continue;
+
+        const rawWs = extractFirstWorkspacePath(String(r.workspace_uris || ""));
+        const resolvedWs = rawWs ? path.resolve(rawWs) : "";
+        if (rawWs && isNoiseWorkspacePath(rawWs) && !rootPathToProjectId.has(resolvedWs)) continue;
+
+        // Skip orphaned summary entries that have neither local conversation DB nor brain transcript
+        const hasLocalConvDb = fs.existsSync(path.join(this.appDataDir, "conversations", `${convId}.db`));
+        const hasLocalBrain = fs.existsSync(path.join(this.appDataDir, "brain", convId));
+        if (!hasLocalConvDb && !hasLocalBrain) continue;
+
+        const rawProjectId = String(r.project_id || "").trim();
         const modMs = parseSqliteTimestamp(String(r.last_modified_time || ""));
 
-        let resolvedProjectId = rawProjectId;
-        if (!resolvedProjectId || resolvedProjectId === "default-cli-project") {
-          const matchedRealId = workspacePath ? rootPathToRealProjectId.get(workspacePath) : undefined;
-          if (!matchedRealId) continue;
-          resolvedProjectId = matchedRealId;
+        const isOutside = !resolvedWs || rawProjectId === "outside-of-project";
+        let projId = "outside-of-project";
+        if (!isOutside) {
+          const mapped = rootPathToProjectId.get(resolvedWs);
+          if (mapped) {
+            projId = mapped;
+          } else if (rawProjectId && rawProjectId !== "default-cli-project") {
+            projId = rawProjectId;
+            rootPathToProjectId.set(resolvedWs, projId);
+          } else {
+            projId = stableProjectIdForPath(resolvedWs, path.basename(resolvedWs));
+            rootPathToProjectId.set(resolvedWs, projId);
+          }
         }
 
-        const isOutside = resolvedProjectId === "outside-of-project" || !workspacePath;
-
-        const projId = isOutside ? "outside-of-project" : resolvedProjectId;
         const projName = isOutside
           ? "Scratchpad · 自由对话"
-          : (projectNameLookup.get(path.basename(workspacePath)) || path.basename(workspacePath) || resolvedProjectId.slice(0, 8));
+          : (projectNameLookup.get(path.basename(resolvedWs)) || path.basename(resolvedWs) || projId.slice(0, 8));
 
         const prev = seenProjects.get(projId);
         if (!prev || modMs > prev.lastActiveMs) {
           seenProjects.set(projId, {
-            rootPath: isOutside ? "" : workspacePath,
+            rootPath: isOutside ? "" : resolvedWs,
             name: projName,
             lastActiveMs: modMs
           });
         }
 
+        const rawTitle = String(r.title || "").trim();
+        const rawPreview = String(r.preview || "").replace(/\s+/g, " ").trim();
+        const fallbackTitle = rawPreview
+          ? rawPreview.replace(/^\[Agy Go[^\]]*\]\s*/i, "").slice(0, 38)
+          : "未命名对话";
         parsedRows.push({
-          conversationId: String(r.conversation_id),
+          conversationId: convId,
           projectId: projId,
-          workspacePath,
-          title: String(r.title || "").trim() || "未命名对话",
-          preview: String(r.preview || "").trim(),
+          workspacePath: resolvedWs,
+          title: rawTitle || fallbackTitle,
+          preview: rawPreview,
           status: String(r.status || ""),
           lastModifiedMs: modMs,
           parentConversationId: String(r.parent_conversation_id || ""),
@@ -216,11 +396,16 @@ export class WorkspaceEngine {
       return [];
     } finally {
       try {
-        desktopDb?.close();
+        cliDb?.close();
       } catch {
         // ignore
       }
     }
+  }
+
+  /** Backward-compatible alias for CLI single-engine DB sync. */
+  public syncDesktopProjectsFromDb(): DesktopConversationSummaryRow[] {
+    return this.syncCliProjectsFromDb();
   }
 
   public refreshProjects(): Project[] {
@@ -385,8 +570,9 @@ export class WorkspaceEngine {
     const results: ContextSearchItem[] = [];
     const project = this.store.getProject(projectId);
 
-    if ((category === "all" || category === "file" || category === "folder") && project && project.rootPath && fs.existsSync(project.rootPath)) {
-      const files = this.walkFiles(project.rootPath, 300);
+    if ((category === "all" || category === "file") && project && project.rootPath && fs.existsSync(project.rootPath)) {
+      const files = this.walkFiles(project.rootPath, 600);
+      let fileCount = 0;
       for (const rel of files) {
         if (!q || rel.toLowerCase().includes(q)) {
           results.push({
@@ -395,20 +581,41 @@ export class WorkspaceEngine {
             title: path.basename(rel),
             subtitle: rel
           });
-          if (results.length >= 25) break;
+          fileCount++;
+          if (fileCount >= (category === "file" ? 30 : 18)) break;
+        }
+      }
+    }
+
+    if ((category === "all" || category === "folder") && project && project.rootPath && fs.existsSync(project.rootPath)) {
+      const dirs = this.walkDirs(project.rootPath, 200);
+      let dirCount = 0;
+      for (const rel of dirs) {
+        if (!q || rel.toLowerCase().includes(q)) {
+          results.push({
+            kind: "folder",
+            value: rel,
+            title: path.basename(rel),
+            subtitle: `${rel}/`
+          });
+          dirCount++;
+          if (dirCount >= (category === "folder" ? 25 : 8)) break;
         }
       }
     }
 
     if (category === "all" || category === "conversation") {
-      for (const conv of this.store.listConversations(projectId, false).slice(0, 15)) {
+      let convCount = 0;
+      for (const conv of this.store.listConversations(projectId, false).slice(0, 20)) {
         if (!q || conv.title.toLowerCase().includes(q) || conv.summary.toLowerCase().includes(q)) {
           results.push({
             kind: "conversation",
             value: conv.id,
             title: conv.title,
-            subtitle: conv.summary || conv.runState
+            subtitle: conv.summary || conv.id.slice(0, 8)
           });
+          convCount++;
+          if (convCount >= (category === "conversation" ? 20 : 6)) break;
         }
       }
     }
@@ -427,42 +634,44 @@ export class WorkspaceEngine {
     }
 
     if (category === "all" || category === "mcp") {
-      for (const server of this.discoverMcpServers()) {
-        if (!q || server.toLowerCase().includes(q)) {
+      for (const item of this.discoverMcpAndPlugins()) {
+        if (!q || item.title.toLowerCase().includes(q) || item.subtitle.toLowerCase().includes(q)) {
           results.push({
             kind: "mcp",
-            value: server,
-            title: server,
-            subtitle: "MCP Server"
+            value: item.value,
+            title: item.title,
+            subtitle: item.subtitle
           });
         }
       }
     }
 
     if (category === "all" || category === "rule") {
-      const rules = ["Working Preferences", "Swift 6 Strict Concurrency", "Liquid Glass HIG"];
-      for (const rule of rules) {
-        if (!q || rule.toLowerCase().includes(q)) {
+      for (const rule of this.discoverRules(project?.rootPath)) {
+        if (!q || rule.title.toLowerCase().includes(q) || rule.subtitle.toLowerCase().includes(q)) {
           results.push({
             kind: "rule",
-            value: rule,
-            title: rule,
-            subtitle: "Workspace Rule"
+            value: rule.value,
+            title: rule.title,
+            subtitle: rule.subtitle
           });
         }
       }
     }
 
-    return results.slice(0, 35);
+    return results.slice(0, 45);
   }
 
   public listArtifacts(conversationId: string): ArtifactItem[] {
     const items: ArtifactItem[] = [];
+    const seenPaths = new Set<string>();
     const brainDir = path.join(this.appDataDir, "brain", conversationId);
     if (fs.existsSync(brainDir)) {
       for (const entry of fs.readdirSync(brainDir, { withFileTypes: true })) {
         if (entry.isFile() && !entry.name.startsWith(".")) {
           const full = path.join(brainDir, entry.name);
+          if (seenPaths.has(full)) continue;
+          seenPaths.add(full);
           const stat = fs.statSync(full);
           const ext = path.extname(entry.name).toLowerCase();
           const kind: ArtifactItem["kind"] =
@@ -524,16 +733,18 @@ export class WorkspaceEngine {
     };
   }
 
-  private cachedSkills: { loadedAt: number; items: SlashCommandItem[] } | null = null;
+  private cachedSkillsByProject = new Map<string, { loadedAt: number; items: SlashCommandItem[] }>();
 
   public discoverSlashCommandsAndSkills(projectId?: string): SlashCommandItem[] {
     const now = Date.now();
+    const cacheKey = projectId || "__global__";
+    const cached = this.cachedSkillsByProject.get(cacheKey);
     let skills: SlashCommandItem[];
-    if (this.cachedSkills && now - this.cachedSkills.loadedAt < 30_000) {
-      skills = this.cachedSkills.items;
+    if (cached && now - cached.loadedAt < 30_000) {
+      skills = cached.items;
     } else {
       skills = this.scanSkillsDirectories(projectId);
-      this.cachedSkills = { loadedAt: now, items: skills };
+      this.cachedSkillsByProject.set(cacheKey, { loadedAt: now, items: skills });
     }
     const merged = [...BUILTIN_SLASH_COMMANDS];
     const seen = new Set(merged.map((c) => c.command.toLowerCase()));
@@ -554,6 +765,19 @@ export class WorkspaceEngine {
       path.join(home, ".agents", "skills"),
       path.join(this.appDataDir, "builtin", "skills")
     ];
+    // Include skills bundled inside installed Antigravity plugins
+    const pluginsDir = path.join(home, ".gemini", "config", "plugins");
+    if (fs.existsSync(pluginsDir)) {
+      try {
+        for (const entry of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
+          if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+          const pSkills = path.join(pluginsDir, entry.name, "skills");
+          if (fs.existsSync(pSkills)) dirs.push(pSkills);
+        }
+      } catch {
+        // ignore
+      }
+    }
     if (projectId) {
       const proj = this.store.getProject(projectId);
       if (proj?.rootPath) {
@@ -897,26 +1121,137 @@ export class WorkspaceEngine {
   }
 
   public discoverModels(): string[] {
-    return ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Gemini Helium"];
+    return [
+      "Gemini 4 Neon",
+      "Gemini 4 Carbon",
+      "Gemini 4 Hydrogen",
+      "Gemini Helium",
+      "Orchestrator (Neon)",
+      "Orchestrator (Carbon)",
+      "Claude Opus 5.5",
+      "Claude Sonnet 5.5"
+    ];
   }
 
   public discoverMcpServers(): string[] {
-    const mcpPath = path.join(this.appDataDir, "mcp_config.json");
-    if (fs.existsSync(mcpPath)) {
+    const candidates = [
+      path.join(this.appDataDir, "mcp_config.json"),
+      path.join(os.homedir(), ".gemini", "config", "mcp_config.json")
+    ];
+    const servers = new Set<string>();
+    for (const mcpPath of candidates) {
+      if (!fs.existsSync(mcpPath)) continue;
       try {
         const parsed = JSON.parse(fs.readFileSync(mcpPath, "utf8")) as { mcpServers?: Record<string, unknown> };
-        if (parsed.mcpServers) return Object.keys(parsed.mcpServers);
+        if (parsed.mcpServers) {
+          for (const key of Object.keys(parsed.mcpServers)) servers.add(key);
+        }
       } catch {
         // ignore
       }
     }
-    return ["MobileBuildMCP", "xcode"];
+    return servers.size > 0 ? Array.from(servers) : ["MobileBuildMCP", "xcode"];
   }
 
-  private walkFiles(root: string, limit: number): string[] {
+  public discoverMcpAndPlugins(): Array<{ value: string; title: string; subtitle: string }> {
+    const items: Array<{ value: string; title: string; subtitle: string }> = [];
+    const seen = new Set<string>();
+    const home = os.homedir();
+
+    for (const server of this.discoverMcpServers()) {
+      const key = `mcp:${server}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      items.push({ value: server, title: server, subtitle: "MCP Server" });
+    }
+
+    const pluginsDir = path.join(home, ".gemini", "config", "plugins");
+    if (fs.existsSync(pluginsDir)) {
+      try {
+        for (const entry of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
+          if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+          const pj = path.join(pluginsDir, entry.name, "plugin.json");
+          if (!fs.existsSync(pj)) continue;
+          try {
+            const parsed = JSON.parse(fs.readFileSync(pj, "utf8")) as {
+              name?: string;
+              displayName?: string;
+              description?: string;
+            };
+            const name = parsed.name || entry.name;
+            const key = `plugin:${name}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            items.push({
+              value: `plugin:${name}`,
+              title: parsed.displayName || name,
+              subtitle: `插件 · ${(parsed.description || name).slice(0, 60)}`
+            });
+          } catch {
+            // ignore malformed plugin.json
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    return items;
+  }
+
+  public discoverRules(projectRoot?: string): Array<{ value: string; title: string; subtitle: string }> {
+    const items: Array<{ value: string; title: string; subtitle: string }> = [];
+    const seen = new Set<string>();
+    const pushRule = (absPath: string, title: string, subtitle: string) => {
+      if (seen.has(absPath) || !fs.existsSync(absPath)) return;
+      seen.add(absPath);
+      items.push({ value: absPath, title, subtitle });
+    };
+
+    const home = os.homedir();
+    pushRule(path.join(home, ".gemini", "AGENTS.md"), "Global AGENTS.md", "全局工作规范");
+    if (projectRoot && fs.existsSync(projectRoot)) {
+      pushRule(path.join(projectRoot, "AGENTS.md"), "AGENTS.md", "项目规则");
+      pushRule(path.join(projectRoot, "CLAUDE.md"), "CLAUDE.md", "项目规则");
+      for (const rulesDir of [path.join(projectRoot, ".gemini", "rules"), path.join(projectRoot, ".agents", "rules")]) {
+        if (!fs.existsSync(rulesDir)) continue;
+        try {
+          for (const entry of fs.readdirSync(rulesDir, { withFileTypes: true })) {
+            if (entry.isFile() && entry.name.endsWith(".md")) {
+              pushRule(path.join(rulesDir, entry.name), entry.name, "项目规则");
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const globalRulesDir = path.join(home, ".gemini", "config", "rules");
+    if (fs.existsSync(globalRulesDir)) {
+      try {
+        for (const entry of fs.readdirSync(globalRulesDir, { withFileTypes: true })) {
+          if (entry.isFile() && entry.name.endsWith(".md")) {
+            pushRule(path.join(globalRulesDir, entry.name), entry.name, "全局规则");
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    return items;
+  }
+
+  private walkDirs(root: string, limit: number): string[] {
     const collected: string[] = [];
-    const walk = (dir: string, relBase: string) => {
-      if (collected.length >= limit) return;
+    const isHome = path.resolve(root) === path.resolve(os.homedir());
+    const maxDepth = isHome ? 2 : 4;
+    const deadline = Date.now() + 120;
+    let visitedDirs = 0;
+
+    const walk = (dir: string, relBase: string, depth: number) => {
+      if (collected.length >= limit || depth > maxDepth || visitedDirs >= 250 || Date.now() > deadline) return;
+      visitedDirs++;
       let entries: fs.Dirent[];
       try {
         entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -924,17 +1259,49 @@ export class WorkspaceEngine {
         return;
       }
       for (const entry of entries) {
-        if (collected.length >= limit) return;
-        if (IGNORE_DIRS.has(entry.name) || entry.name.startsWith(".DS_Store")) continue;
+        if (collected.length >= limit || Date.now() > deadline) return;
+        if (!entry.isDirectory() || IGNORE_DIRS.has(entry.name) || entry.name.startsWith(".")) continue;
+        if (isHome && depth === 0 && HOME_SKIP_DIRS.has(entry.name)) continue;
+        const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+        collected.push(rel);
+        walk(path.join(dir, entry.name), rel, depth + 1);
+      }
+    };
+    walk(root, "", 0);
+    return collected;
+  }
+
+  private walkFiles(root: string, limit: number): string[] {
+    const collected: string[] = [];
+    const isHome = path.resolve(root) === path.resolve(os.homedir());
+    const maxDepth = isHome ? 2 : 6;
+    const deadline = Date.now() + 140;
+    let visitedDirs = 0;
+
+    const walk = (dir: string, relBase: string, depth: number) => {
+      if (collected.length >= limit || depth > maxDepth || visitedDirs >= 300 || Date.now() > deadline) return;
+      visitedDirs++;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (collected.length >= limit || Date.now() > deadline) return;
+        if (IGNORE_DIRS.has(entry.name) || entry.name === ".DS_Store") continue;
         const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
         if (entry.isDirectory()) {
-          walk(path.join(dir, entry.name), rel);
+          if (entry.name.startsWith(".") && entry.name !== ".github" && entry.name !== ".agents") continue;
+          if (isHome && depth === 0 && HOME_SKIP_DIRS.has(entry.name)) continue;
+          walk(path.join(dir, entry.name), rel, depth + 1);
         } else if (entry.isFile()) {
+          if (entry.name.startsWith(".") && ![".env", ".env.example", ".gitignore", ".npmrc", ".editorconfig"].includes(entry.name)) continue;
           collected.push(rel);
         }
       }
     };
-    walk(root, "");
+    walk(root, "", 0);
     return collected;
   }
 }
@@ -947,21 +1314,45 @@ function parseSkillFrontmatter(raw: string, fallbackName: string): { name: strin
     const fm = fmMatch[1];
     const nameMatch = /^name:\s*["']?([^\n"']+)["']?/m.exec(fm);
     if (nameMatch && nameMatch[1]) name = nameMatch[1].trim();
-    const descInline = /^description:\s*(?![>-])["']?([^\n"']+)["']?/m.exec(fm);
-    if (descInline && descInline[1]) {
-      description = descInline[1].trim();
+    const descBlock = /^description:[ \t]*[>|][+-]?[ \t]*\n((?:[ \t]+.*\n?)+)/m.exec(fm);
+    if (descBlock && descBlock[1]) {
+      description = descBlock[1]
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .join(" ");
     } else {
-      const descBlock = /^description:\s*[>-]-?\s*\n((?:[ \t]+.*\n?)+)/m.exec(fm);
-      if (descBlock && descBlock[1]) {
-        description = descBlock[1]
-          .split("\n")
-          .map((l) => l.trim())
-          .filter(Boolean)
-          .join(" ");
+      const descInline = /^description:[ \t]+(?![>|](?:[+-])?(?:\s|$))["']?([^\n"']+)["']?/m.exec(fm);
+      if (descInline && descInline[1]) {
+        description = descInline[1].trim();
       }
     }
   }
   return { name, description: description.slice(0, 140) };
+}
+
+function expandHomePath(raw: string): string {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "";
+  if (trimmed === "~") return os.homedir();
+  if (trimmed.startsWith("~/")) return path.join(os.homedir(), trimmed.slice(2));
+  return trimmed;
+}
+
+export function stableProjectIdForPath(rootPath: string, fallbackName = "workspace"): string {
+  const key = rootPath ? path.resolve(rootPath) : fallbackName;
+  const hash = crypto.createHash("sha256").update(key).digest("hex").slice(0, 12);
+  return `proj_${hash}`;
+}
+
+export function isNoiseWorkspacePath(rawPath: string): boolean {
+  const p = rawPath.trim();
+  if (!p) return false;
+  return (
+    p === "/" ||
+    p.includes("/Application Support/orca/acp-") ||
+    p.includes("/.orca/bots/")
+  );
 }
 
 function extractFirstWorkspacePath(rawJson: string): string {

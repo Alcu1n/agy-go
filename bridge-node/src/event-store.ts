@@ -106,6 +106,45 @@ export class EventStore {
     `);
   }
 
+  /**
+   * Ensures cached projects/conversations/events belong to the active single-engine scope
+   * (e.g. `cli_single_engine:<appDataDir>`). Switching from legacy Desktop-mirror cache to
+   * pure Antigravity CLI engine purges stale Desktop mirror rows while preserving paired devices
+   * and host settings intact.
+   */
+  public ensureEngineScope(scopeKey: string): boolean {
+    const row = this.db
+      .prepare(`SELECT value_json FROM kv_settings WHERE key = 'engine_scope'`)
+      .get() as { value_json: string } | undefined;
+    const prevScope = row ? String(JSON.parse(row.value_json) || "") : "";
+    if (prevScope === scopeKey) return false;
+
+    const hasExistingData = Number(
+      (this.db.prepare(`SELECT COUNT(*) AS cnt FROM conversations`).get() as { cnt?: number } | undefined)?.cnt || 0
+    ) > 0 || Number(
+      (this.db.prepare(`SELECT COUNT(*) AS cnt FROM projects`).get() as { cnt?: number } | undefined)?.cnt || 0
+    ) > 0;
+
+    if (hasExistingData || prevScope !== "") {
+      this.db.exec(`
+        DELETE FROM events;
+        DELETE FROM conversations;
+        DELETE FROM projects;
+        DELETE FROM transcript_cursors;
+        DELETE FROM idempotency_keys;
+      `);
+      try {
+        this.db.exec(`DROP TABLE IF EXISTS thread_links;`);
+      } catch {
+        // ignore
+      }
+    }
+    this.db
+      .prepare(`INSERT INTO kv_settings (key, value_json) VALUES ('engine_scope', ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`)
+      .run(JSON.stringify(scopeKey));
+    return hasExistingData;
+  }
+
   public notifyWorkspaceChanged(): void {
     if (this.workspaceListeners.size === 0) return;
     if (this.workspaceEmitTimer) return;
@@ -166,6 +205,20 @@ export class EventStore {
 
   public getProject(id: string): Project | null {
     const r = this.db.prepare(`SELECT * FROM projects WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      rootPath: String(r.root_path),
+      gitBranch: String(r.git_branch),
+      dirtyFileCount: Number(r.dirty_file_count),
+      lastActiveMs: Number(r.last_active_ms)
+    };
+  }
+
+  public getProjectByRootPath(rootPath: string): Project | null {
+    if (!rootPath) return null;
+    const r = this.db.prepare(`SELECT * FROM projects WHERE root_path = ? ORDER BY last_active_ms DESC LIMIT 1`).get(rootPath) as Record<string, unknown> | undefined;
     if (!r) return null;
     return {
       id: String(r.id),

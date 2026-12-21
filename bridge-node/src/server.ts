@@ -11,6 +11,7 @@ import { SecurityManager } from "./security.ts";
 import { BUILTIN_SLASH_COMMANDS, WorkspaceEngine, detectMimeType } from "./workspace-engine.ts";
 import { PtyManager } from "./pty-manager.ts";
 import { AntigravityAdapter } from "./antigravity-adapter.ts";
+import type { AcpSpawnConfig } from "./persistent-acp-pool.ts";
 import { HostDiscoveryAndPower } from "./discovery.ts";
 import type { ApprovalDecision, ContextReference, Conversation, HostSettings, PairingQRPayload } from "./types.ts";
 
@@ -24,6 +25,8 @@ export interface BridgeServerOptions {
   demoMode?: boolean;
   relayUrl?: string;
   allowDevBypassPairing?: boolean;
+  acpSpawnConfig?: () => AcpSpawnConfig;
+  autoStartCliServer?: boolean;
 }
 
 export class AgyBridgeServer {
@@ -42,6 +45,8 @@ export class AgyBridgeServer {
   private readonly startedAtMs = Date.now();
   private actualHttpPort: number;
   private actualTlsPort?: number;
+  private workspaceVersion = 1;
+  private unsubscribeWorkspaceVersion: (() => void) | null = null;
 
   constructor(opts: BridgeServerOptions) {
     this.opts = opts;
@@ -56,13 +61,21 @@ export class AgyBridgeServer {
       demoMode: opts.demoMode,
       appDataDir: opts.appDataDir,
       dataDir: opts.dataDir,
+      acpSpawnConfig: opts.acpSpawnConfig,
+      autoStartCliServer: opts.autoStartCliServer,
       onPushEvent: (conversationId, title, body, riskLevel, approvalId) => {
         this.dispatchEncryptedPush(conversationId, title, body, riskLevel, approvalId).catch(() => {});
       }
     });
+    this.unsubscribeWorkspaceVersion = this.store.subscribeWorkspace(() => {
+      this.workspaceVersion++;
+    });
 
     this.agyVersion = detectAgyVersion();
-    this.workspace.syncDesktopProjectsFromDb();
+    if (!opts.demoMode) {
+      this.store.ensureEngineScope(`cli_single_engine_v2:${path.resolve(this.workspace.appDataDir)}`);
+    }
+    this.workspace.syncCliProjectsFromDb();
     const existingRoots = new Set(this.store.listProjects().map((p) => p.rootPath));
     for (const ws of opts.workspaces) {
       const resolved = path.resolve(ws);
@@ -282,8 +295,11 @@ export class AgyBridgeServer {
       spkiSha256: this.security.identity.spkiSha256,
       desktopLockedConversations: this.adapter.listDesktopLockedConversations(),
       desktopRelays: this.adapter.listActiveDesktopRelays(),
-      lsEndpointReady: this.adapter.isDesktopLsEndpointReady(),
-      desktopAppRunning: this.adapter.isDesktopAntigravityRunning()
+      lsEndpointReady: this.adapter.isCliServerReady(),
+      desktopAppRunning: false,
+      engineMode: this.adapter.getEngineMode(),
+      cliServerReady: this.adapter.isCliServerReady(),
+      acpWorkerWarm: this.adapter.isAcpWorkerWarm()
     };
   }
 
@@ -360,6 +376,8 @@ export class AgyBridgeServer {
 
   public async stop(): Promise<void> {
     if (this.relayPollTimer) clearInterval(this.relayPollTimer);
+    this.unsubscribeWorkspaceVersion?.();
+    this.unsubscribeWorkspaceVersion = null;
     this.adapter.stop();
     this.pty.closeAll();
     this.discovery.stopAll();
@@ -467,35 +485,288 @@ export class AgyBridgeServer {
         return;
       }
       if (pathname === "/v1/admin/desktop-relay/pull" && req.method === "POST") {
-        const body = await readJsonBody(req);
-        const relayId = String(body.relayId || "");
-        const conversationId = String(body.conversationId || "");
-        const canSendMessage = Boolean(body.canSendMessage);
-        if (!relayId) {
-          sendJson(res, 400, { ok: false, error: "relayId required" });
-          return;
-        }
-        const command = await this.adapter.pullDesktopRelayCommand({
-          relayId,
-          conversationId,
-          canSendMessage
-        });
+        // Legacy MCP App relay poll endpoint kept as graceful no-op in CLI single-engine mode
         sendJson(res, 200, {
           ok: true,
-          command,
+          command: null,
           status: this.getAdminStatus(false)
         });
         return;
       }
       if (pathname === "/v1/admin/desktop-relay/ack" && req.method === "POST") {
-        const body = await readJsonBody(req);
-        const accepted = this.adapter.ackDesktopRelayCommand({
-          commandId: String(body.commandId || ""),
-          ok: Boolean(body.ok),
-          error: body.error ? String(body.error) : undefined,
-          createdConversationId: body.createdConversationId ? String(body.createdConversationId) : undefined
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      if (pathname === "/v1/admin/workbench" && req.method === "GET") {
+        const htmlCandidates = [
+          path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../antigravity-plugin/dist/relay.html"),
+          path.join(os.homedir(), ".gemini", "config", "plugins", "agy-go", "dist", "relay.html")
+        ];
+        const htmlFile = htmlCandidates.find((p) => fs.existsSync(p));
+        if (!htmlFile) {
+          sendJson(res, 404, { error: "Workbench HTML not built yet. Run npm run build in antigravity-plugin." });
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" });
+        res.end(fs.readFileSync(htmlFile, "utf8"));
+        return;
+      }
+      if (pathname === "/v1/admin/workbench/snapshot" && req.method === "GET") {
+        const includeArchived = url.searchParams.get("includeArchived") === "1";
+        const forceQuota = url.searchParams.get("forceQuota") === "1";
+        const requestedId = (url.searchParams.get("conversationId") || "").trim();
+        const projects = this.workspace.refreshProjects();
+        const conversations = this.store
+          .listConversations(undefined, includeArchived)
+          .map((c) => this.adapter.decorateConversation(c));
+        // Never block initial workbench paint on slow CLI quota fallback; cap wait at 350ms unless forced
+        const quotaPromise = this.adapter.getAccountQuota(forceQuota).catch(() => null);
+        const quota = forceQuota
+          ? await quotaPromise
+          : await Promise.race([
+              quotaPromise,
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 350))
+            ]);
+        const activeConvs = conversations.filter((c) => !c.archived);
+        let initialConvId =
+          (requestedId && conversations.find((c) => c.id === requestedId)?.id) ||
+          activeConvs.find((c) => c.runState === "RUN_STATE_RUNNING")?.id ||
+          "";
+        if (!initialConvId && activeConvs.length > 0) {
+          // Prefer most recent conversation that actually has transcript/events on disk
+          const withHistory = activeConvs.find((c) => {
+            if (c.latestSequence > 0) return true;
+            const tp = path.join(this.workspace.appDataDir, "brain", c.id, ".system_generated", "logs", "transcript.jsonl");
+            return fs.existsSync(tp);
+          });
+          initialConvId = (withHistory || activeConvs[0]).id;
+        }
+        let initialEvents: unknown[] = [];
+        let initialLatestSequence = 0;
+        if (initialConvId) {
+          this.adapter.syncTranscriptForConversation(initialConvId);
+          const evts = this.store.getEventsAfter(initialConvId, 0, 0);
+          initialEvents = evts;
+          initialLatestSequence = evts.length > 0 ? evts[evts.length - 1].sequence : 0;
+        }
+        sendJson(res, 200, {
+          ok: true,
+          workspaceVersion: this.workspaceVersion,
+          status: this.getAdminStatus(false),
+          projects,
+          conversations,
+          quota,
+          models: this.workspace.discoverModels(),
+          hostSettings: this.store.getHostSettings(),
+          initialConversationId: initialConvId || undefined,
+          initialEvents,
+          initialLatestSequence
         });
-        sendJson(res, 200, { ok: accepted });
+        return;
+      }
+      if (pathname === "/v1/admin/workbench/wait-workspace" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const sinceVersion = Number(body.sinceVersion || 0);
+        const includeArchived = Boolean(body.includeArchived);
+        const waitMs = Math.max(0, Math.min(12_000, Number(body.waitMs || 0)));
+        if (waitMs > 0 && sinceVersion >= this.workspaceVersion) {
+          await new Promise<void>((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              unsub();
+              req.off("close", finish);
+              resolve();
+            };
+            const unsub = this.store.subscribeWorkspace(finish);
+            const timer = setTimeout(finish, waitMs);
+            req.on("close", finish);
+          });
+        }
+        sendJson(res, 200, {
+          ok: true,
+          changed: this.workspaceVersion > sinceVersion,
+          workspaceVersion: this.workspaceVersion,
+          status: this.getAdminStatus(false),
+          projects: this.store.listProjects(),
+          conversations: this.store
+            .listConversations(undefined, includeArchived)
+            .map((c) => this.adapter.decorateConversation(c))
+        });
+        return;
+      }
+      if (pathname === "/v1/admin/workbench/events" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const conversationId = String(body.conversationId || "").trim();
+        const afterSequence = Number(body.afterSequence || 0);
+        const waitMs = Math.max(0, Math.min(12_000, Number(body.waitMs || 0)));
+        if (!conversationId) {
+          sendJson(res, 400, { ok: false, error: "conversationId required" });
+          return;
+        }
+        this.adapter.syncTranscriptForConversation(conversationId);
+        let events = this.store.getEventsAfter(conversationId, afterSequence, 0);
+        if (events.length === 0 && waitMs > 0) {
+          this.adapter.registerLiveStream(conversationId);
+          try {
+            await new Promise<void>((resolve) => {
+              let done = false;
+              let coalesceTimer: NodeJS.Timeout | null = null;
+              const finish = () => {
+                if (done) return;
+                done = true;
+                clearTimeout(timeoutTimer);
+                if (coalesceTimer) clearTimeout(coalesceTimer);
+                unsub();
+                req.off("close", finish);
+                resolve();
+              };
+              const unsub = this.store.subscribe(conversationId, () => {
+                // Coalesce bursty streaming deltas over 35ms for crisp UI & low RPC overhead
+                if (!coalesceTimer) {
+                  coalesceTimer = setTimeout(finish, 35);
+                }
+              });
+              const timeoutTimer = setTimeout(finish, waitMs);
+              req.on("close", finish);
+            });
+          } finally {
+            this.adapter.unregisterLiveStream(conversationId);
+          }
+          events = this.store.getEventsAfter(conversationId, afterSequence, 0);
+        }
+        const conv = this.store.getConversation(conversationId);
+        const latestSequence = events.length > 0
+          ? events[events.length - 1].sequence
+          : Math.max(afterSequence, conv?.latestSequence || 0);
+        sendJson(res, 200, {
+          ok: true,
+          conversationId,
+          events,
+          latestSequence,
+          conversation: conv ? this.adapter.decorateConversation(conv) : null
+        });
+        return;
+      }
+      if (pathname === "/v1/admin/workbench/rpc" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const method = String(body.method || "").trim();
+        const params = (body.params && typeof body.params === "object")
+          ? (body.params as Record<string, unknown>)
+          : {};
+        const allowedMethods = new Set([
+          "ListProjects",
+          "RegisterProject",
+          "CreateProject",
+          "BrowseHostDirectories",
+          "ListConversations",
+          "CreateConversation",
+          "UpdateConversation",
+          "DeleteConversation",
+          "GetEvents",
+          "SendPrompt",
+          "CancelRun",
+          "SubmitApproval",
+          "AnswerQuestion",
+          "SearchWorkspaceContext",
+          "ListSlashCommands",
+          "GetWorkspaceDiff",
+          "GetFileDiff",
+          "ListArtifacts",
+          "ReadArtifact",
+          "ReadFile",
+          "GetAccountQuota",
+          "GetHostSettings",
+          "UpdateHostSettings"
+        ]);
+        if (!allowedMethods.has(method)) {
+          sendJson(res, 400, { ok: false, error: `Workbench RPC not allowed: ${method}` });
+          return;
+        }
+        try {
+          const result = await this.dispatchRpc(method, params, req);
+          sendJson(res, 200, { ok: true, result });
+        } catch (err) {
+          sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+        }
+        return;
+      }
+      if (pathname === "/v1/admin/workbench/image" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const filePath = String(body.path || "").trim();
+        const projectId = String(body.projectId || "");
+        const conversationId = body.conversationId ? String(body.conversationId) : undefined;
+        const resolved = this.workspace.resolveSafeFile(projectId, filePath, conversationId);
+        if (!resolved) {
+          sendJson(res, 404, { ok: false, error: "Image file not found or outside allowed workspace" });
+          return;
+        }
+        const stat = fs.statSync(resolved.absolutePath);
+        if (stat.size > 8 * 1024 * 1024) {
+          sendJson(res, 413, { ok: false, error: "Image exceeds 8MB inline preview limit" });
+          return;
+        }
+        const mimeType = detectMimeType(resolved.absolutePath).split(";")[0].trim();
+        const b64 = fs.readFileSync(resolved.absolutePath).toString("base64");
+        sendJson(res, 200, {
+          ok: true,
+          mimeType,
+          fileName: path.basename(resolved.absolutePath),
+          dataUri: `data:${mimeType};base64,${b64}`
+        });
+        return;
+      }
+      if (pathname === "/v1/admin/workbench/export-payload" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const conversationId = String(body.conversationId || "").trim();
+        const conv = this.store.getConversation(conversationId);
+        if (!conv) {
+          sendJson(res, 404, { ok: false, error: "Conversation not found" });
+          return;
+        }
+        this.adapter.syncTranscriptForConversation(conversationId);
+        const project = this.store.getProject(conv.projectId);
+        const events = this.store.getEventsAfter(conversationId, 0, 0);
+        const turns: Array<{ role: "user" | "assistant"; text: string }> = [];
+        for (const e of events) {
+          if (e.payload.type === "userMessage" && e.payload.text.trim()) {
+            turns.push({ role: "user", text: e.payload.text.trim() });
+          } else if (e.payload.type === "textDelta" && e.payload.delta) {
+            const last = turns[turns.length - 1];
+            if (last && last.role === "assistant") {
+              last.text += e.payload.delta;
+            } else {
+              turns.push({ role: "assistant", text: e.payload.delta });
+            }
+          }
+        }
+        const fullTranscriptPath = path.join(this.workspace.appDataDir, "brain", conversationId, ".system_generated", "logs", "transcript_full.jsonl");
+        const compactTranscriptPath = path.join(this.workspace.appDataDir, "brain", conversationId, ".system_generated", "logs", "transcript.jsonl");
+        const transcriptPath = fs.existsSync(fullTranscriptPath)
+          ? fullTranscriptPath
+          : (fs.existsSync(compactTranscriptPath) ? compactTranscriptPath : "");
+
+        const lines: string[] = [
+          `[从 Agy Go CLI 会话导入：${conv.title} (${conversationId})]`,
+          project?.rootPath ? `工作区路径：${project.rootPath}` : "",
+          transcriptPath ? `完整原始日志（可直接 read_file 查阅）：${transcriptPath}` : "",
+          "",
+          "最近完整对话记录：",
+          ...turns.slice(-10).map((t) => `${t.role === "user" ? "用户" : "助手"}：\n${t.text.trim().slice(0, 2400)}`),
+          "",
+          "请基于以上上下文继续协助我（如果我接下来发出新需求，请直接衔接处理）。"
+        ].filter((x) => x !== undefined);
+
+        sendJson(res, 200, {
+          ok: true,
+          conversationId,
+          title: conv.title,
+          terminalCommand: `agy --server -r ${conversationId}`,
+          transcriptPath,
+          exportPrompt: lines.join("\n")
+        });
         return;
       }
       sendJson(res, 404, { error: `Unknown admin endpoint: ${pathname}` });
@@ -561,7 +832,8 @@ export class AgyBridgeServer {
 
     // SSE: Conversation Event Stream with unbounded afterSequence replay
     if (pathname === "/v1/events/stream" && req.method === "GET") {
-      const conversationId = url.searchParams.get("conversationId") || "";
+      const rawConversationId = url.searchParams.get("conversationId") || "";
+      const conversationId = this.adapter.resolveLogicalConversationId(rawConversationId);
       const afterSequence = parseInt(url.searchParams.get("afterSequence") || "0", 10) || 0;
       if (!conversationId) {
         sendJson(res, 400, { error: "conversationId required" });
@@ -642,7 +914,7 @@ export class AgyBridgeServer {
           tailscaleHostname: this.discovery.detectTailscaleHostname() || "",
           relayChannelId: this.security.identity.relayChannelId,
           availableModels: this.workspace.discoverModels(),
-          capabilities: ["acp", "conversation_service", "desktop_mirror", "git_diff", "pty", "artifacts", "e2ee_push", "account_quota"],
+          capabilities: ["acp", "acp_pool", "cli_single_engine", "cli_server", "git_diff", "pty", "artifacts", "e2ee_push", "account_quota"],
           slashCommands: this.workspace.discoverSlashCommandsAndSkills(),
           pairedDevices: this.security.listDevices()
         };
@@ -656,6 +928,26 @@ export class AgyBridgeServer {
 
       case "ListProjects":
         return { projects: this.workspace.refreshProjects() };
+
+      case "RegisterProject": {
+        const project = this.workspace.registerExistingProject(
+          String(body.rootPath || body.path || ""),
+          body.name ? String(body.name) : undefined
+        );
+        return { project, projects: this.store.listProjects() };
+      }
+
+      case "CreateProject": {
+        const project = this.workspace.createNewProject({
+          parentDir: String(body.parentDir || ""),
+          name: String(body.name || ""),
+          initGit: body.initGit !== undefined ? Boolean(body.initGit) : true
+        });
+        return { project, projects: this.store.listProjects() };
+      }
+
+      case "BrowseHostDirectories":
+        return this.workspace.browseHostDirectories(body.path ? String(body.path) : undefined);
 
       case "ListConversations":
         return {
@@ -697,7 +989,7 @@ export class AgyBridgeServer {
       }
 
       case "UpdateConversation": {
-        const conversationId = String(body.conversationId || "");
+        const conversationId = this.adapter.resolveLogicalConversationId(String(body.conversationId || ""));
         const fields = {
           title: body.title !== undefined ? String(body.title) : undefined,
           pinned: body.pinned !== undefined ? Boolean(body.pinned) : undefined,
@@ -718,14 +1010,14 @@ export class AgyBridgeServer {
       }
 
       case "DeleteConversation": {
-        const conversationId = String(body.conversationId || "");
-        const deleted = this.store.deleteConversation(conversationId);
+        const conversationId = this.adapter.resolveLogicalConversationId(String(body.conversationId || ""));
         this.adapter.deleteInDesktopLS(conversationId).catch(() => {});
+        const deleted = this.store.deleteConversation(conversationId);
         return { deleted };
       }
 
       case "GetEvents": {
-        const conversationId = String(body.conversationId || "");
+        const conversationId = this.adapter.resolveLogicalConversationId(String(body.conversationId || ""));
         const afterSequence = Number(body.afterSequence || 0);
         this.adapter.syncTranscriptForConversation(conversationId);
         return { events: this.store.getEventsAfter(conversationId, afterSequence, 0) };

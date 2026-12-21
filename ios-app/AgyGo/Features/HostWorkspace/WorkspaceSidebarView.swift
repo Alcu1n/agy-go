@@ -14,7 +14,7 @@ public struct WorkspaceSidebarView: View {
                 .overlay(AgyTheme.hairline)
                 .padding(.top, 8)
 
-            // True Desktop Antigravity 2.0 Project Folder Tree -> Conversations
+            // Antigravity CLI Project Folder Tree -> Conversations
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
                     if store.projects.isEmpty {
@@ -73,7 +73,7 @@ public struct WorkspaceSidebarView: View {
                 Button {
                     Task { await refreshAll() }
                 } label: {
-                    Label("立即同步桌面项目与对话", systemImage: "arrow.clockwise")
+                    Label("立即同步项目与对话", systemImage: "arrow.clockwise")
                 }
             } label: {
                 HStack(spacing: 10) {
@@ -129,7 +129,7 @@ public struct WorkspaceSidebarView: View {
                         .background(AgyTheme.elevatedSurface.opacity(0.75), in: Circle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("同步桌面端")
+                .accessibilityLabel("同步项目")
 
                 Button {
                     store.isShowingSettingsSheet = true
@@ -434,7 +434,7 @@ public struct WorkspaceSidebarView: View {
             Image(systemName: "folder.badge.questionmark")
                 .font(.system(size: 26))
                 .foregroundStyle(AgyTheme.subtleText)
-            Text("暂无同步的桌面项目")
+            Text("暂无同步的项目")
                 .font(.subheadline.weight(.medium))
             Button("配对宿主机") {
                 store.isShowingPairingSheet = true
